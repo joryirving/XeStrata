@@ -40,7 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y git cmake ninja-build g++ lld libhwloc-dev \
-            libzstd-dev libzstd-static opencl-headers python3 ca-certificates curl
+            libzstd-dev opencl-headers python3 ca-certificates curl
       - name: Cache intel/llvm install
         id: llvm
         uses: actions/cache@v4
@@ -64,7 +64,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y git cmake ninja-build g++ lld libhwloc-dev \
-            libzstd-dev libzstd-static libblosc2-dev python3 python3-venv patchelf \
+            libzstd-dev libblosc2-dev python3 python3-venv patchelf \
             ccache opencl-headers ca-certificates curl unzip xz-utils
       - name: Restore intel/llvm
         uses: actions/cache/restore@v4
