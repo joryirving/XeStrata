@@ -54,6 +54,20 @@ def post(url: str, payload: dict, timeout: float = 1800):
 
 
 def post_stream(url: str, payload: dict, timeout: float = 1800):
+    """Streamed POST; returns (completion_tokens_seen, ttft, wall, engine_usage).
+    Requests usage in the final chunk; servers that reject the field retry without."""
+    payload = dict(payload)
+    payload["stream_options"] = {"include_usage": True}
+    try:
+        return _stream(url, payload, timeout)
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            raise
+        payload.pop("stream_options")
+        return _stream(url, payload, timeout)
+
+
+def _stream(url: str, payload: dict, timeout: float = 1800):
     """Streamed POST; returns (completion_tokens_seen, ttft, wall, engine_usage)."""
     req = urllib.request.Request(
         url.rstrip("/") + "/v1/chat/completions",
@@ -96,19 +110,36 @@ def est_tokens(text: str) -> int:
 
 
 def bench_prefill(url, model, targets_ktok, temp):
+    """Non-streamed max_tokens=8: usage.prompt_tokens is exact (streams carry no
+    usage without stream_options); engine `timings` recorded as reference; wall
+    is authoritative."""
     rows = []
+
+    def one(chars, tag):
+        prompt = filler(chars, tag) + PROMPT_TAIL
+        body, wall = post(url, {"model": model, "messages": [{"role": "user", "content": prompt}],
+                                "max_tokens": 8, "temperature": temp})
+        return prompt, body, wall
+
+    prompt, body, _ = one(4096, "rie-cal")
+    pt0 = (body.get("usage") or {}).get("prompt_tokens") or est_tokens(prompt)
+    cpt = 4096 / max(pt0, 1)
+    print(f"filler calibration: ~{cpt:.2f} chars/token", flush=True)
     for kt in targets_ktok:
-        prompt = filler(kt * 4096, f"rie-{kt}k") + PROMPT_TAIL
-        payload = {"model": model, "messages": [{"role": "user", "content": prompt}],
-                   "max_tokens": 8, "temperature": temp, "stream": True}
-        _, ttft, wall, usage, _ = post_stream(url, payload)
-        ttft = ttft if ttft is not None else wall
-        pt = (usage or {}).get("prompt_tokens") or est_tokens(prompt)
-        ct = (usage or {}).get("completion_tokens", 8)
-        rows.append({"prompt_tokens": pt, "ttft_s": round(ttft, 2),
-                     "prefill_tps": round((pt - ct) / max(ttft, 1e-6), 1),
-                     "wall_s": round(wall, 2), "usage": usage})
-        print(f"prefill {pt:>7} tok: {rows[-1]['prefill_tps']:>7.1f} t/s  ttft {ttft:.1f}s", flush=True)
+        try:
+            prompt, body, wall = one(int(kt * 1024 * cpt), f"rie-{kt}k")
+        except urllib.error.HTTPError as e:
+            rows.append({"target_ktok": kt, "skipped": e.read().decode()[:200]})
+            print(f"prefill {kt}k target: skipped ({e.code})", flush=True)
+            continue
+        usage = body.get("usage") or {}
+        pt = usage.get("prompt_tokens") or est_tokens(prompt)
+        ct = usage.get("completion_tokens", 8)
+        eng = body.get("timings") or {}
+        rows.append({"target_ktok": kt, "prompt_tokens": pt, "wall_s": round(wall, 2),
+                     "prefill_tps": round((pt - ct) / max(wall, 1e-6), 1),
+                     "engine_timings": eng})
+        print(f"prefill {pt:>7} tok: {rows[-1]['prefill_tps']:>7.1f} t/s wall", flush=True)
     return rows
 
 
