@@ -104,6 +104,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DSTRATA_LICENSE=free -DSTRATA_ENABLE_XE=ON -DSTRATA_NATIVE_EXPERTS=ON \
             -DSTRATA_BUILD_TESTS=OFF -DSTRATA_PORTABLE=ON \
+            -DSTRATA_HIP_ARCHS= -DSTRATA_CUDA_ARCHS= \
             -DSTRATA_GGML_DIR="$PWD/third_party/main/llama.cpp" \
             -DSTRATA_DEVICE_LINK_CACHE="$PWD/.devlink" \
             -DSTRATA_PACKAGE=ON -DSTRATA_PACKAGE_NAME=xestrata-rie \
