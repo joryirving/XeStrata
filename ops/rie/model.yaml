@@ -1,0 +1,55 @@
+# RIE experimental workload on Layla (direct kubectl, NOT Flux-managed — Flux never
+# GCs resources it does not own). Owned by the RIE program; delete when done.
+#
+# Lifecycle:
+#   apply:   kubectl apply -f ops/rie/model.yaml -f ops/rie/isvc.yaml
+#   park:    kubectl -n llm patch inferenceservice qwen4-35b-rie -p '{"spec":{"suspend":true}}'
+#   delete:  kubectl -n llm delete inferenceservice qwen4-35b-rie; kubectl -n llm delete model qwen4-35b-rie
+#
+# Memory safety: production qwen4-35b-layla requests 20Gi/limits 40Gi on the same
+# node. Before loading the experimental engine, scale production to 0 (LiteLLM
+# one-way fallback routes qwen4-35b-slow to Ganyu) and restore it afterwards:
+#   kubectl -n llm scale inferenceservice qwen4-35b-layla --replicas=0   # experiment
+#   kubectl -n llm scale inferenceservice qwen4-35b-layla --replicas=1   # done
+# Benchmark only against the pod endpoint, never LiteLLM.
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: qwen4-35b-rie
+  namespace: llm
+  labels:
+    app.kubernetes.io/managed-by: rie
+spec:
+  format: gguf
+  quantization: UD-IQ4_XS
+  hardware:
+    accelerator: intel
+  source: hf://unsloth/Qwen4-35B-A3B-GGUF@3260a77d6f04ad2a5b227b1915b6a1d148140fad
+  sourceSecretRef:
+    name: huggingface
+  files:
+    # same bytes as production -> instant prefetch hit on the existing cache claim
+    - UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+    - engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file
+    - MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf
+    # extra for the XeStrata engine: its PLE table is shard 2, MTP draft head is the
+    # standalone Q8_0 gguf (fed to tools/mtp_rt.py); matches setup.py pins at rev 3260a77d
+    - UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
+    - MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
+  fileSha256:
+    UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf: 9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832
+    engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file: 0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec
+    MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf: 641fb7844ce537112ac48b6a73d24dc5069eddb206e8a4f9e2fe21511640546c
+    UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf: 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
+    MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf: 09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6
+  modelCache:
+    claimName: llmkube-layla-cache
+  prefetch: true
+  prefetchNodeSelector:
+    kubernetes.io/hostname: layla
+  prefetchTolerations:
+    - key: llm-workload
+      operator: Exists
+      effect: NoSchedule
+  refreshPolicy: IfNotPresent
+  reclaimPolicy: Retain

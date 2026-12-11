@@ -1,0 +1,70 @@
+# RIE experimental InferenceService on Layla (direct kubectl, not Flux; owned by RIE).
+# runtime: generic -> our command/args verbatim; probes /health from serve/server.py.
+#
+# MEMORY PRECONDITION (see model.yaml header): scale production qwen4-35b-layla to 0
+# before this pod loads, restore to 1 afterwards. Priority llmkube-low so a
+# production scale-up preempts it rather than the node OOMing.
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: qwen4-35b-rie
+  namespace: llm
+  labels:
+    app.kubernetes.io/managed-by: rie
+spec:
+  runtime: generic
+  # retag rie-latest to a digest before applying; :latest + IfNotPresent is a footgun
+  image: ghcr.io/joryirving/xestrata-rie:rie-latest
+  imagePullPolicy: IfNotPresent
+  modelRef: qwen4-35b-rie
+  modelCache:
+    claimName: llmkube-layla-cache
+  nodeSelector:
+    kubernetes.io/hostname: layla
+  tolerations:
+    - key: llm-workload
+      operator: Exists
+      effect: NoSchedule
+  priority: low
+  contextSize: 204800
+  parallelSlots: 2
+  resources:
+    cpu: "10"
+    memory: 24Gi
+    memoryLimit: 48Gi
+  command: ["/bin/sh", "-c"]
+  args:
+    - |
+      set -e
+      sh /rie/init.sh prepare
+      exec sh /rie/init.sh serve
+  extraVolumes:
+    - name: render
+      hostPath:
+        path: /dev/dri/renderD128
+        type: CharDevice
+    - name: rie-data
+      emptyDir:
+        sizeLimit: 40Gi
+    - name: rie-init
+      configMap:
+        name: rie-init
+  extraVolumeMounts:
+    - name: render
+      mountPath: /dev/dri/renderD128
+    - name: rie-data
+      mountPath: /data/rie
+    - name: rie-init
+      mountPath: /rie
+  probeOverrides:
+    startup:
+      httpGet: { path: /health, port: 8080 }
+      periodSeconds: 15
+      failureThreshold: 720
+    readiness:
+      httpGet: { path: /health, port: 8080 }
+      periodSeconds: 10
+    liveness:
+      httpGet: { path: /health, port: 8080 }
+      periodSeconds: 30
+      failureThreshold: 12

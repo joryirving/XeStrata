@@ -107,8 +107,8 @@ jobs:
             -DSTRATA_PACKAGE=ON -DSTRATA_PACKAGE_NAME=xestrata-rie \
             -DSTRATA_PACKAGE_COMMIT="${GITHUB_SHA}" \
             -DSTRATA_PACKAGE_RUNTIME='{"intel":["libze1","libze-intel-gpu1","libigc2","libigdfcl2"],"onednn":["intel-opencl-icd","ocl-icd-libopencl1"]}'
-      - name: Build engine (serve targets only)
-        run: cmake --build build/engine --target strata strata-device onemath_backend_libs -j 32
+      - name: Build engine
+        run: cmake --build build/engine -j 32
       - name: Assemble staging tree
         run: |
           set -x
