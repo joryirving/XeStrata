@@ -16,7 +16,9 @@ on:
 
 concurrency:
   group: rie-image-${{ github.ref }}
-  cancel-in-progress: true
+  # never cancel: the toolchain job's cache only saves on success, so a cancelled
+  # run loses an hour of LLVM compile
+  cancel-in-progress: false
 
 permissions:
   contents: read
