@@ -82,8 +82,9 @@ def post_stream(url: str, payload: dict, timeout: float = 1800):
             for ch in chunk.get("choices", []):
                 if ch.get("finish_reason"):
                     finish = ch["finish_reason"]
-                delta = (ch.get("delta") or {}).get("content")
-                if delta:
+                delta = (ch.get("delta") or {})
+                piece = delta.get("content") or delta.get("reasoning_content")
+                if piece:
                     if ttft is None:
                         ttft = time.monotonic() - t0
                     tokens += 1
@@ -101,6 +102,7 @@ def bench_prefill(url, model, targets_ktok, temp):
         payload = {"model": model, "messages": [{"role": "user", "content": prompt}],
                    "max_tokens": 8, "temperature": temp, "stream": True}
         _, ttft, wall, usage, _ = post_stream(url, payload)
+        ttft = ttft if ttft is not None else wall
         pt = (usage or {}).get("prompt_tokens") or est_tokens(prompt)
         ct = (usage or {}).get("completion_tokens", 8)
         rows.append({"prompt_tokens": pt, "ttft_s": round(ttft, 2),
@@ -117,6 +119,7 @@ def bench_decode(url, model, temp, tokens, reps):
         payload = {"model": model, "messages": [{"role": "user", "content": prompt}],
                    "max_tokens": tokens, "temperature": temp, "stream": True}
         n, ttft, wall, usage, finish = post_stream(url, payload)
+        ttft = ttft if ttft is not None else wall
         ct = (usage or {}).get("completion_tokens", n)
         decode_tps = ct / max(wall - ttft, 1e-6)
         rows.append({"completion_tokens": ct, "ttft_s": round(ttft, 2),
@@ -143,7 +146,8 @@ def bench_concurrency(url, model, temp, streams, tokens):
     delivered = total / wall
     rows = {"streams": streams, "wall_s": round(wall, 1), "tokens": total,
             "delivered_t_per_wall_s": round(delivered, 1),
-            "per_stream_ttft_s": [round(t, 1) for _, t, _, _, _ in results]}
+            "per_stream_ttft_s": [round(t if t is not None else w, 1)
+                                  for _, t, w, _, _ in results]}
     print(f"{streams} streams: {delivered:.1f} delivered t/wall-s over {wall:.1f}s "
           f"({total} tok)", flush=True)
     return rows
