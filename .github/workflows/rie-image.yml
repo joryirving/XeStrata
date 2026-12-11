@@ -32,8 +32,8 @@ jobs:
   # The intel/llvm DPC++ toolchain: built from source (no prebuilt release), keyed by
   # the builder script + patches + runner image, like tools/package/reuse.sh does locally.
   toolchain:
-    runs-on: ubuntu-24.04-8
-    timeout-minutes: 180
+    runs-on: ubuntu-latest
+    timeout-minutes: 420
     steps:
       - uses: actions/checkout@v4
       - name: Install build packages
@@ -51,13 +51,13 @@ jobs:
       - name: Build intel/llvm (free)
         if: steps.llvm.outputs.cache-hit != 'true'
         run: |
-          python3 tools/intel_llvm_build.py --free --yes --no-probe --jobs 8 \
-            --cmake-opt=-DLLVM_RAM_PER_LINK_JOB=12000
+          python3 tools/intel_llvm_build.py --free --yes --no-probe --jobs 4 \
+            --cmake-opt=-DLLVM_RAM_PER_LINK_JOB=14000
 
   image:
     needs: toolchain
-    runs-on: ubuntu-24.04-8
-    timeout-minutes: 360
+    runs-on: ubuntu-latest
+    timeout-minutes: 720
     steps:
       - uses: actions/checkout@v4
       - name: Install build packages
@@ -110,7 +110,7 @@ jobs:
             -DSTRATA_PACKAGE_COMMIT="${GITHUB_SHA}" \
             -DSTRATA_PACKAGE_RUNTIME='{"intel":["libze1","libze-intel-gpu1","libigc2","libigdfcl2"],"onednn":["intel-opencl-icd","ocl-icd-libopencl1"]}'
       - name: Build engine
-        run: cmake --build build/engine -j 8
+        run: cmake --build build/engine -j 4
       - name: Assemble staging tree
         run: |
           set -x
