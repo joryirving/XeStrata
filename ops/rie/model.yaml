@@ -7,10 +7,10 @@
 #   delete:  kubectl -n llm delete inferenceservice qwen4-35b-rie; kubectl -n llm delete model qwen4-35b-rie
 #
 # Memory safety: production qwen4-35b-layla requests 20Gi/limits 40Gi on the same
-# node. Before loading the experimental engine, scale production to 0 (LiteLLM
-# one-way fallback routes qwen4-35b-slow to Ganyu) and restore it afterwards:
-#   kubectl -n llm scale inferenceservice qwen4-35b-layla --replicas=0   # experiment
-#   kubectl -n llm scale inferenceservice qwen4-35b-layla --replicas=1   # done
+# node. Before loading the experimental engine, follow the OPERATOR-MANDATED
+# ownership procedure in ~/git/repo-bench/rie/STATE.md ("Layla inference ownership"):
+# suspend the Flux kustomization llm/litellm FIRST (it re-applies replicas=1 on its
+# 1h sync), then scale production to 0, and restore deterministically afterwards.
 # Benchmark only against the pod endpoint, never LiteLLM.
 apiVersion: inference.llmkube.dev/v1alpha1
 kind: Model

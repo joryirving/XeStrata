@@ -69,6 +69,6 @@ cd "$XES"
 # long prefill steps on a shared-pool iGPU must not trip the stall watchdog
 export XESTRATA_WATCHDOG_S="${XESTRATA_WATCHDOG_S:-300}"
 export XESTRATA_UMA_HEADROOM_GIB="${XESTRATA_UMA_HEADROOM_GIB:-4}"
-export XESTRATA_MEMORY_LIMIT_MIB="${XESTRATA_MEMORY_LIMIT_MIB:-45000}"
+export XESTRATA_MEMORY_LIMIT_MIB="${XESTRATA_MEMORY_LIMIT_MIB:-50000}"
 exec python3 serve/server.py --engine xestrata --config "$RIE_CFG" \
   --host 0.0.0.0 --port 8080 --no-api-key
