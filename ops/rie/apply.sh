@@ -5,8 +5,18 @@
 #   sh ops/rie/apply.sh                 # uses rie-latest, resolves digest
 #   sh ops/rie/apply.sh sha256:...      # pins an explicit digest
 set -e
-DIGEST="${1:-$(skopeo inspect --raw docker://ghcr.io/joryirving/xestrata-rie:rie-latest \
-  | python3 -c 'import json,sys; print("sha256:"+json.load(sys.stdin)["_manifest"]["digest"][7:])')}"
+resolve_digest() {
+  if command -v skopeo >/dev/null 2>&1; then
+    skopeo inspect --raw docker://ghcr.io/joryirving/xestrata-rie:rie-latest \
+      | python3 -c 'import json,sys; print("sha256:"+json.load(sys.stdin)["_manifest"]["digest"][7:])'
+  else
+    # digest of the pushed manifest, as the registry reports it
+    docker buildx imagetools inspect ghcr.io/joryirving/xestrata-rie:rie-latest \
+      | awk '/^Digest:/{print $2}'
+  fi
+}
+DIGEST="${1:-$(resolve_digest)}"
+[ -n "$DIGEST" ] || { echo "rie: cannot resolve rie-latest digest (image not pushed yet?)"; exit 1; }
 echo "pinning image digest: $DIGEST"
 
 kubectl -n llm create configmap rie-init --from-file=init.sh=ops/rie/init.sh \
