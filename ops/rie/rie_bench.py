@@ -24,13 +24,18 @@ FILLER_ALPHABET = (string.ascii_letters + string.digits + " .,;:!?'-")
 
 
 def filler(n_chars: int, tag: str) -> str:
-    """Deterministic pseudo-random filler (PRNG over the tag: matched prompts across arms)."""
-    out = []
+    """Deterministic pseudo-random filler (crc32-seeded PRNG: matched prompts across arms)."""
     seed = zlib.crc32(tag.encode()) | 1
-    while sum(len(s) + 1 for s in out) < n_chars:
+    alpha = FILLER_ALPHABET.encode()
+    na = len(alpha)
+    out = bytearray()
+    while len(out) < n_chars:
         seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
-        out.append(FILLER_ALPHABET[seed % len(FILLER_ALPHABET)])
-    return "".join(out)[:n_chars]
+        out.append(alpha[(seed >> 8) % na])
+        if len(out) % 64 == 0:                       # word-ish breaks keep tokenization stable-ish
+            seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+            out.append(alpha[(seed >> 8) % na])
+    return out[:n_chars].decode()
 
 
 PROMPT_TAIL = ")Summarise the text above in five sentences."
