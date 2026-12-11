@@ -52,7 +52,7 @@ jobs:
         if: steps.llvm.outputs.cache-hit != 'true'
         run: |
           python3 tools/intel_llvm_build.py --free --yes --no-probe --jobs 4 \
-            --cmake-opt=-DLLVM_RAM_PER_LINK_JOB=14000
+            --ram-per-link-job 12000
 
   image:
     needs: toolchain
