@@ -1,0 +1,162 @@
+# SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+# SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
+# RIE experimental image: free-mode Intel SYCL engine -> ghcr.io/joryirving/xestrata-rie.
+# Toolchain (intel/llvm) and ccache/device-link caches are GHA caches; see RIE.md.
+name: rie-image
+
+on:
+  push:
+    branches: [rie]
+  workflow_dispatch:
+    inputs:
+      rebuild_all:
+        description: wipe the ccache and devlink caches first
+        type: boolean
+        default: false
+
+concurrency:
+  group: rie-image-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/joryirving/xestrata-rie
+  LLVM_DIR: ${{ github.workspace }}/.tools/intel-llvm/install
+
+jobs:
+  # The intel/llvm DPC++ toolchain: built from source (no prebuilt release), keyed by
+  # the builder script + patches + runner image, like tools/package/reuse.sh does locally.
+  toolchain:
+    runs-on: ubuntu-24.04-32
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git cmake ninja-build g++ lld libhwloc-dev \
+            libzstd-dev libzstd-static opencl-headers python3 ca-certificates curl
+      - name: Cache intel/llvm install
+        id: llvm
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LLVM_DIR }}
+          key: intel-llvm-v7.2.1-${{ hashFiles('tools/intel_llvm_build.py', 'third_party/main/intel-llvm/patches/**') }}-${{ image.os }}-${{ image.version }}
+          lookup-only: ${{ !inputs.rebuild_all }}
+      - name: Build intel/llvm (free)
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/intel_llvm_build.py --free --yes --no-probe --jobs 32 \
+            --cmake-opt=-DLLVM_RAM_PER_LINK_JOB=12000
+
+  image:
+    needs: toolchain
+    runs-on: ubuntu-24.04-32
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git cmake ninja-build g++ lld libhwloc-dev \
+            libzstd-dev libzstd-static libblosc2-dev python3 python3-venv patchelf \
+            ccache opencl-headers ca-certificates curl unzip xz-utils
+      - name: Restore intel/llvm
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.LLVM_DIR }}
+          key: intel-llvm-v7.2.1-${{ hashFiles('tools/intel_llvm_build.py', 'third_party/main/intel-llvm/patches/**') }}-${{ image.os }}-${{ image.version }}
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-free-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'setup.py') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-free-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'setup.py') }}-
+            ccache-free-
+      - name: Restore device-link cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.devlink
+          key: devlink-free-${{ hashFiles('cmake/StrataDeviceLinkCache.cmake', 'src/kernels/**') }}-${{ github.run_id }}
+          restore-keys: |
+            devlink-free-
+      - name: Fetch pinned llama.cpp (ggml)
+        run: |
+          commit=$(sed -n 's/^LLAMA_CPP_COMMIT = "\([0-9a-f]*\)"$/\1/p' setup.py)
+          curl -fsSL -o /tmp/llama.zip "https://github.com/ggml-org/llama.cpp/archive/${commit}.zip"
+          unzip -q /tmp/llama.zip -d /tmp/llama
+          mv /tmp/llama/llama.cpp-* "${{ github.workspace }}/third_party/main/llama.cpp"
+      - name: Configure (free, Intel-only)
+        run: |
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPILERCHECK=content CCACHE_BASEDIR="$PWD"
+          export CCACHE_MAXSIZE=8G CCACHE_UMASK=002 CCACHE_KEEP="keep"
+          cmake -G Ninja -S . -B build/engine \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DCMAKE_C_COMPILER="$LLVM_DIR/bin/clang" \
+            -DCMAKE_CXX_COMPILER="$LLVM_DIR/bin/clang++" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DSTRATA_LICENSE=free -DSTRATA_ENABLE_XE=ON -DSTRATA_NATIVE_EXPERTS=ON \
+            -DSTRATA_BUILD_TESTS=OFF -DSTRATA_PORTABLE=ON \
+            -DSTRATA_GGML_DIR="$PWD/third_party/main/llama.cpp" \
+            -DSTRATA_DEVICE_LINK_CACHE="$PWD/.devlink" \
+            -DSTRATA_PACKAGE=ON -DSTRATA_PACKAGE_NAME=xestrata-rie \
+            -DSTRATA_PACKAGE_COMMIT="${GITHUB_SHA}" \
+            -DSTRATA_PACKAGE_RUNTIME='{"intel":["libze1","libze-intel-gpu1","libigc2","libigdfcl2"],"onednn":["intel-opencl-icd","ocl-icd-libopencl1"]}'
+      - name: Build engine (serve targets only)
+        run: cmake --build build/engine --target strata strata-device onemath_backend_libs -j 32
+      - name: Assemble staging tree
+        run: |
+          set -x
+          if ! DESTDIR="$PWD/stage" cmake --install build/engine --strip; then
+            # some install rules belong to targets this image does not build (image/vision/train);
+            # serve only needs the engine dir + program tree, so stage them directly
+            rm -rf stage
+            mkdir -p stage/usr/lib/xestrata/engine/lib stage/usr/bin
+            cp -aL build/engine/strata build/engine/strata-device stage/usr/lib/xestrata/engine/
+            find build/engine \( -name 'libsycl.so*' -o -name 'libur_adapter_*.so*' \
+              -o -name 'libumf.so*' -o -name 'libonemath*.so*' -o -name 'libdnnl.so*' \) \
+              -exec cp -aL -t stage/usr/lib/xestrata/engine/lib/ {} +
+            cp -aL build/engine/BUILD.json stage/usr/lib/xestrata/engine/ 2>/dev/null || true
+            cp -a setup.py chat.py serve tools ref data stage/ 2>/dev/null || true
+            mkdir -p stage/usr/share
+            mv stage/setup.py stage/chat.py stage/serve stage/tools stage/ref stage/data stage/usr/share/xestrata 2>/dev/null || true
+            printf '#!/bin/sh\nexec python3 /usr/share/xestrata/setup.py "$@"\n' > stage/usr/bin/xestrata
+            chmod +x stage/usr/bin/xestrata
+          fi
+          du -sh stage
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: container/RIE.Containerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:rie-${{ github.sha }}
+            ${{ env.IMAGE }}:rie-latest
+          cache-from: type=gha,scope=rie-image
+          cache-to: type=gha,scope=rie-image,mode=max
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-free-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'setup.py') }}-${{ github.run_id }}
+      - name: Save device-link cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.devlink
+          key: devlink-free-${{ hashFiles('cmake/StrataDeviceLinkCache.cmake', 'src/kernels/**') }}-${{ github.run_id }}
