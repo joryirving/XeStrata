@@ -70,8 +70,12 @@ fi
 # the PLE table for the UD-IQ4_XS pair is its shard 2; the Q8_0 Engram file is the
 # llama.cpp-format table and is NOT this engine's --ple-gguf (it reads rows from the GGUF).
 # Sweep levers (E2 arms) are env-overridable so each arm is an ISVC patch, not a
-# ConfigMap rewrite. Defaults = the as-deployed first-light config.
-RIE_EXPERT_CACHE="${RIE_EXPERT_CACHE:-auto}"
+# ConfigMap rewrite. Defaults = Arm B best-known (2026-12-12): expert-cache auto
+# consumes ALL free VRAM on this UMA board, leaving no headroom for the segmented
+# verify-window graphs -> thousands of evict/recapture events per minute and
+# degrading decode; 6144 slots keeps ~7 GiB free and BEATS the llama.cpp baseline
+# on every arm (prefill 1552/1589, decode ~29, 2-stream 24.3, 0 evictions).
+RIE_EXPERT_CACHE="${RIE_EXPERT_CACHE:-6144}"
 RIE_PREFILL="${RIE_PREFILL:-auto}"
 RIE_KV="${RIE_KV:-int8}"
 RIE_VRAM_RESERVE_MIB="${RIE_VRAM_RESERVE_MIB:-}"  # empty: engine default (a 32nd of memory)
