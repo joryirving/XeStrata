@@ -21,6 +21,14 @@ mtp_gguf() { ls /models/*/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf 2>/dev/null | head -1;
 if [ "$1" = prepare ]; then
   set -e
   cd "$XES"
+  # One-shot: drop the engine's LEARNED expert-ranking (written by
+  # --expert-profile-save into cwd). Random-filler bench/needle traffic
+  # poisons the ranking (learned 2026-12-12: a polluted file halved
+  # prompt-path prefill on every later pod, hit-rate metrics stayed high).
+  # With RIE_RESET_PROFILE=1 the next pod starts from the shipped profile.
+  if [ "${RIE_RESET_PROFILE:-0}" = 1 ]; then
+    rm -f /data/rie/state/expert-profile-*.bin && echo "rie: learned expert profile reset"
+  fi
   export XESTRATA_GGUF_PY="$XES/third_party/main/llama.cpp/gguf-py"
   shard1=$(rie_shard 1); shard2=$(rie_shard 2)
   [ -n "$shard1" ] && [ -f "$shard1" ] || { echo "rie: RIE cache dir (with MTP head) or shard 1 not found"; exit 1; }
