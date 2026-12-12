@@ -13,6 +13,11 @@ metadata:
   labels:
     app.kubernetes.io/managed-by: rie
 spec:
+  # Intel NEO Level Zero driver needs GPU permissions this cluster grants via
+  # privileged (same posture as production qwen4-35b-layla); unprivileged
+  # zeInit fails with ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS.
+  securityContext:
+    privileged: true
   runtime: generic
   # retag rie-latest to a digest before applying; :latest + IfNotPresent is a footgun
   image: ghcr.io/joryirving/xestrata-rie:rie-latest
@@ -40,17 +45,26 @@ spec:
       sh /rie/init.sh prepare
       exec sh /rie/init.sh serve
   extraVolumes:
+    # runtime: generic does NOT auto-mount modelCache (llamacpp runtime does its own
+    # prep); mount the shared claim explicitly. RWO local-hostpath pinned to layla;
+    # prod ISVC must be at 0 replicas while ours holds it (window procedure).
+    - name: model-cache
+      persistentVolumeClaim:
+        claimName: llmkube-layla-cache
     - name: render
       hostPath:
         path: /dev/dri/renderD128
         type: CharDevice
     - name: rie-data
-      emptyDir:
-        sizeLimit: 40Gi
+      # PVC, not emptyDir: pack + MTP runtime + fetched libs survive pod redeploys
+      persistentVolumeClaim:
+        claimName: rie-work
     - name: rie-init
       configMap:
         name: rie-init
   extraVolumeMounts:
+    - name: model-cache
+      mountPath: /models
     - name: render
       mountPath: /dev/dri/renderD128
     - name: rie-data

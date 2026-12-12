@@ -25,9 +25,32 @@ if [ "$1" = prepare ]; then
   shard1=$(rie_shard 1); shard2=$(rie_shard 2)
   [ -n "$shard1" ] && [ -f "$shard1" ] || { echo "rie: RIE cache dir (with MTP head) or shard 1 not found"; exit 1; }
   [ -f "$shard2" ] || { echo "rie: shard 2 (PLE table) not found in $shard1 dir"; exit 1; }
-  if [ ! -f "$RIE_PACK/experts.bin" ]; then
+  if [ ! -f "$RIE_PACK/native_experts.txt" ]; then
     echo "rie: packing experts from $shard1 (one-time)"
     python3 tools/iq_pack.py --gguf "$shard1" --out "$RIE_PACK" --compat-bf16
+  fi
+  # runtime compression libs the image lacks (engine was built against the runner's
+  # libblosc2; Fedora's dnf cannot install into this image at runtime). Extract the
+  # pinned fc45 shared objects next to the data; idempotent, offline after first run.
+  if [ ! -e "$RIE_DATA/native-libs/libblosc2.so.7" ]; then
+    mkdir -p "$RIE_DATA/native-libs"
+    # hwloc-libs: the Level Zero UR adapter needs libhwloc.so.15 (the runner had it;
+    # the fc45 base image does not) or the SYCL runtime sees no GPU at all.
+    for pkg in blosc2 zlib-ng hwloc-libs; do
+      # ask the image's own repo config for the right rpm URL (mirrors move; the
+      # debug pass showed repoquery resolves cleanly inside this pod network)
+      url=$(dnf repoquery --location "$pkg.x86_64" 2>/dev/null | grep x86_64 | head -1)
+      [ -n "$url" ] || case $pkg in
+        blosc2) url=https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Everything/x86_64/os/Packages/b/blosc2-2.22.0-3.fc45.x86_64.rpm;;
+        zlib-ng) url=https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Everything/x86_64/os/Packages/z/zlib-ng-2.3.3-6.fc45.x86_64.rpm;;
+        hwloc-libs) url=https://dl.fedoraproject.org/pub/fedora/linux/updates/45/Everything/x86_64/Packages/h/hwloc-libs-2.16.0-1.fc45.x86_64.rpm;;
+      esac
+      curl -fsS --retry 3 --connect-timeout 20 -o /tmp/$pkg.rpm "$url" \
+        || { echo "rie: fetch $pkg failed ($url)"; exit 1; }
+      rpm2cpio /tmp/$pkg.rpm | python3 /rie/cpio_extract.py "$RIE_DATA/native-libs" >/dev/null
+    done
+    # the engine's SONAME is libblosc2.so.7 (runner build); fc45 ships .so.6
+    ln -sf libblosc2.so.2.22.0 "$RIE_DATA/native-libs/libblosc2.so.7"
   fi
   if [ ! -d "$RIE_MTP" ]; then
     echo "rie: preparing MTP runtime (one-time)"
@@ -62,18 +85,23 @@ cat > "$RIE_CFG" <<EOF
     "--max-context", "102400"
   ],
   "cwd": "/data/rie/state",
+  "log": "$RIE_DATA/engine.log",
   "tokenizer": "$RIE_PACK/tokenizer",
   "model_name": "qwen4-35b-a3b-rie",
   "family": "qwen4-35b-a3b",
   "parallel": 2,
-  "lib_dirs": ["$ENG/lib"]
+  "lib_dirs": ["$ENG/lib", "$RIE_DATA/native-libs"]
 }
 EOF
 mkdir -p /data/rie/state
 cd "$XES"
 # long prefill steps on a shared-pool iGPU must not trip the stall watchdog
 export XESTRATA_WATCHDOG_S="${XESTRATA_WATCHDOG_S:-300}"
+# cold first load (experts -> iGPU, PLE table, from disk) can pass the 900 s default
+export XESTRATA_ENGINE_READY_S="${XESTRATA_ENGINE_READY_S:-3600}"
 export XESTRATA_UMA_HEADROOM_GIB="${XESTRATA_UMA_HEADROOM_GIB:-4}"
 export XESTRATA_MEMORY_LIMIT_MIB="${XESTRATA_MEMORY_LIMIT_MIB:-50000}"
+# no API key + cluster-internal only: accept any Host (probes arrive as the svc DNS name)
+export XESTRATA_ALLOWED_HOSTS="${XESTRATA_ALLOWED_HOSTS:-*}"
 exec python3 serve/server.py --engine xestrata --config "$RIE_CFG" \
   --host 0.0.0.0 --port 8080 --no-api-key

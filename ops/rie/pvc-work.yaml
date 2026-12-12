@@ -1,0 +1,15 @@
+# RIE experiment working data: iq_pack output, MTP runtime, fetched native libs.
+# Ours (ledger); delete with the experiment. local-hostpath binds to layla with the pod.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rie-work
+  namespace: llm
+  labels:
+    app.kubernetes.io/managed-by: rie
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-hostpath
+  resources:
+    requests:
+      storage: 40Gi
