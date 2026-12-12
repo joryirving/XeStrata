@@ -99,6 +99,7 @@ jobs:
           cmake -G Ninja -S . -B build/engine \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr \
+            -DCMAKE_INSTALL_LIBDIR=lib \
             -DCMAKE_C_COMPILER="$LLVM_DIR/bin/clang" \
             -DCMAKE_CXX_COMPILER="$LLVM_DIR/bin/clang++" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
@@ -114,23 +115,12 @@ jobs:
         run: cmake --build build/engine -j 4
       - name: Assemble staging tree
         run: |
-          set -x
-          if ! DESTDIR="$PWD/stage" cmake --install build/engine --strip; then
-            # some install rules belong to targets this image does not build (image/vision/train);
-            # serve only needs the engine dir + program tree, so stage them directly
-            rm -rf stage
-            mkdir -p stage/usr/lib/xestrata/engine/lib stage/usr/bin
-            cp -aL build/engine/strata build/engine/strata-device stage/usr/lib/xestrata/engine/
-            find build/engine \( -name 'libsycl.so*' -o -name 'libur_adapter_*.so*' \
-              -o -name 'libumf.so*' -o -name 'libonemath*.so*' -o -name 'libdnnl.so*' \) \
-              -exec cp -aL -t stage/usr/lib/xestrata/engine/lib/ {} +
-            cp -aL build/engine/BUILD.json stage/usr/lib/xestrata/engine/ 2>/dev/null || true
-            cp -a setup.py chat.py serve tools ref data stage/ 2>/dev/null || true
-            mkdir -p stage/usr/share
-            mv stage/setup.py stage/chat.py stage/serve stage/tools stage/ref stage/data stage/usr/share/xestrata 2>/dev/null || true
-            printf '#!/bin/sh\nexec python3 /usr/share/xestrata/setup.py "$@"\n' > stage/usr/bin/xestrata
-            chmod +x stage/usr/bin/xestrata
-          fi
+          set -e
+          # the install rule for NOTICES.json expects it pre-generated (container.sh does the same)
+          python3 tools/package/engine_notices.py --src . --build build/engine \
+            --out build/engine/package/NOTICES.json
+          DESTDIR="$PWD/stage" cmake --install build/engine --strip
+          test -x stage/usr/lib/xestrata/engine/xestrata-engine
           du -sh stage
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
