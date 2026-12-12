@@ -42,7 +42,10 @@ def one_turn(url, model, convo):
     req = urllib.request.Request(
         url.rstrip("/") + "/v1/chat/completions",
         data=json.dumps({"model": model, "messages": convo, "max_tokens": 150,
-                         "temperature": 1.0}).encode(),
+                         "temperature": 1.0,
+                         # thinking-mode replies can leave content null at max_tokens;
+                         # soak measures a plain chat turn
+                         "chat_template_kwargs": {"enable_thinking": False}}).encode(),
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=1200) as r:
         body = json.loads(r.read())
