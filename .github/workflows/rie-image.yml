@@ -7,6 +7,9 @@ name: rie-image
 on:
   push:
     branches: [rie]
+    # ops-only commits (ConfigMap scripts, window tooling) must not burn a full
+    # engine rebuild: the live lane consumes them via ConfigMap + env levers.
+    paths-ignore: ['ops/**', 'docs/**', '*.md']
   workflow_dispatch:
     inputs:
       rebuild_all:
@@ -113,7 +116,11 @@ jobs:
             -DSTRATA_PACKAGE_COMMIT="${GITHUB_SHA}" \
             -DSTRATA_PACKAGE_RUNTIME='{"intel":["libze1","libze-intel-gpu1","libigc2","libigdfcl2"],"onednn":["intel-opencl-icd","ocl-icd-libopencl1"]}'
       - name: Build engine
-        run: cmake --build build/engine -j 4
+        run: |
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPILERCHECK=content CCACHE_BASEDIR="$PWD"
+          export CCACHE_MAXSIZE=8G
+          cmake --build build/engine -j 4
+          ccache -s | tail -6
       - name: Assemble staging tree
         run: |
           set -e
