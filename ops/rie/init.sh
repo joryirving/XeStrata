@@ -78,6 +78,13 @@ fi
 RIE_EXPERT_CACHE="${RIE_EXPERT_CACHE:-6144}"
 RIE_PREFILL="${RIE_PREFILL:-auto}"
 RIE_KV="${RIE_KV:-int8}"
+# Per-slot context window. 256K arm (262144): int8 KV ~4.8 GiB/slot at full
+# depth (docs: ~0.6 GiB/32K), allocated lazily; pair with kv-resident streaming
+# if VRAM pressure returns (engine streams overflow KV to pinned host RAM).
+RIE_MAXCTX="${RIE_MAXCTX:-102400}"
+RIE_KV_RESIDENT="${RIE_KV_RESIDENT:-}"  # empty: engine default; "auto" = host-RAM KV streaming
+RES_ARG=""; [ -n "$RIE_KV_RESIDENT" ] && RES_ARG=",
+    \"--kv-resident\", \"$RIE_KV_RESIDENT\""
 RIE_VRAM_RESERVE_MIB="${RIE_VRAM_RESERVE_MIB:-}"  # empty: engine default (a 32nd of memory)
 VRAM_ARG=""; [ -n "$RIE_VRAM_RESERVE_MIB" ] && VRAM_ARG=",
     \"--vram-reserve-mib\", \"$RIE_VRAM_RESERVE_MIB\""
@@ -94,7 +101,7 @@ cat > "$RIE_CFG" <<EOF
     "--mtp", "$RIE_MTP",
     "--draft", "mtp",
     "--kv", "$RIE_KV",
-    "--max-context", "102400"${VRAM_ARG}
+    "--max-context", "$RIE_MAXCTX"${RES_ARG}${VRAM_ARG}
   ],
   "cwd": "/data/rie/state",
   "log": "$RIE_DATA/engine.log",
