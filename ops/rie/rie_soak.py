@@ -46,7 +46,10 @@ def one_turn(url, model, convo):
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=1200) as r:
         body = json.loads(r.read())
-    return body["choices"][0]["message"]["content"]
+    msg = body["choices"][0]["message"]
+    # Xestrata with thinking ON streams the prose into reasoning_content and can
+    # leave content empty at max_tokens; the soak only needs a turn to complete.
+    return (msg.get("content") or msg.get("reasoning_content") or "")[:200]
 
 
 def worker(url, model, wid, stop, stats, lock):
