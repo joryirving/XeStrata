@@ -69,6 +69,14 @@ fi
 # Args mirror setup.py's qwen4 path (main(), the --pack/--native/--ple-gguf block):
 # the PLE table for the UD-IQ4_XS pair is its shard 2; the Q8_0 Engram file is the
 # llama.cpp-format table and is NOT this engine's --ple-gguf (it reads rows from the GGUF).
+# Sweep levers (E2 arms) are env-overridable so each arm is an ISVC patch, not a
+# ConfigMap rewrite. Defaults = the as-deployed first-light config.
+RIE_EXPERT_CACHE="${RIE_EXPERT_CACHE:-auto}"
+RIE_PREFILL="${RIE_PREFILL:-auto}"
+RIE_KV="${RIE_KV:-int8}"
+RIE_VRAM_RESERVE_MIB="${RIE_VRAM_RESERVE_MIB:-}"  # empty: engine default (a 32nd of memory)
+VRAM_ARG=""; [ -n "$RIE_VRAM_RESERVE_MIB" ] && VRAM_ARG=",
+    \"--vram-reserve-mib\", \"$RIE_VRAM_RESERVE_MIB\""
 cat > "$RIE_CFG" <<EOF
 {
   "exe": "$ENG/xestrata-engine",
@@ -77,12 +85,12 @@ cat > "$RIE_CFG" <<EOF
     "--native", "$(rie_shard 1)",
     "--ple-gguf", "$(rie_shard 2)",
     "--expert-profile", "$XES/data/expert-profile-qwen4-35b.bin",
-    "--expert-cache", "auto",
-    "--prefill", "auto", "--spec", "auto", "--spec-min-p", "0.5",
+    "--expert-cache", "$RIE_EXPERT_CACHE",
+    "--prefill", "$RIE_PREFILL", "--spec", "auto", "--spec-min-p", "0.5",
     "--mtp", "$RIE_MTP",
     "--draft", "mtp",
-    "--kv", "int8",
-    "--max-context", "102400"
+    "--kv", "$RIE_KV",
+    "--max-context", "102400"${VRAM_ARG}
   ],
   "cwd": "/data/rie/state",
   "log": "$RIE_DATA/engine.log",
