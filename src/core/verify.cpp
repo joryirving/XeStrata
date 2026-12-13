@@ -546,6 +546,7 @@ Verifier::~Verifier() {
         if (kv.second) strata::gpu::graph_destroy(kv.second);
     if (arena_b_) strata::gpu::free(arena_b_);
     if (h_commitb_) strata::gpu::free(h_commitb_);
+    if (commitb_dev_) strata::gpu::free(commitb_dev_);   // the dma doorbell's rows (XESTRATA_BATCH_DOORBELL=dma)
     for (auto* m : {&save_bm_, &dcommit_bm_})
         for (auto& kv : *m)
             if (kv.second) strata::gpu::graph_destroy(kv.second);
@@ -3500,7 +3501,27 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         err = "verify: batch windows do not support the looped adapter yet";
         return false;
     }
-    if (win_.segmented()) { err = "verify: batch windows need a GPU whose running kernels see the host's writes"; return false; }
+    // XESTRATA_BATCH_DOORBELL (auto | dma | mapped, default mapped): how a batch window's commit rows reach the GPU.
+    // mapped (today, unchanged): the host writes the pinned staging h_commitb_ and the captured commit graph's first
+    // kernel volatile-reads it (capture_commit_batch's copy_i32_from_mapped) - the coherence direction
+    // doorbell_visible probes and an integrated board fails, which is what win_.segmented() guards.
+    // dma (the spike): the host writes the same staging, and the rows cross as one queue/DMA host->device copy into
+    // the device-resident commitb_dev_, enqueued on cs_ just before the commit graph launches; every reader inside
+    // that graph reads commitb_dev_. The copy engine is the direction this board already proves every streamed
+    // expert, so batch windows can init where the mapped doorbell cannot. Nothing here changes the mapped path.
+    // What dma does NOT swap (a trial must still clear these, see PATH-B-DESIGN and the spike report): the window's own
+    // per-layer handshake in MoeWindow::experts - the rings the host reads and the flag waits the captured window
+    // records (wait_flag / wait_flag_ge_or, moe_window.cpp), which take the command-processor memop path only where
+    // strata::gpu::stream_wait_u32_ge works, and the mapped plan and CPU-share rows those waits guard.
+    if (const char* v = strata::env_get("BATCH_DOORBELL")) batch_dma_ = std::strcmp(v, "dma") == 0;
+    if (win_.segmented() && !batch_dma_) { err = "verify: batch windows need a GPU whose running kernels see the host's writes"; return false; }
+    if (batch_dma_ && slots.size() > 1) {
+        // the spike copies one staging region ahead of one commit graph; with several slots the windows each slot
+        // leaves in flight would race on it, and the row bookkeeping was never validated there. Today's RIE
+        // deployment is single-slot, so refuse rather than guess: run a multi-slot window with the env unset.
+        err = "verify: XESTRATA_BATCH_DOORBELL=dma is a single-slot spike (it refuses batch windows over more than one session slot)";
+        return false;
+    }
     if (slots.empty()) {
         err = "verify: init_slots needs at least one session";
         return false;
@@ -3524,6 +3545,13 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     }
     commitb_ = (int32_t*) arena_b_;
     tail_snap_b_ = reinterpret_cast<float*>(static_cast<uint8_t*>(arena_b_) + a);
+    if (batch_dma_ && !strata::gpu::alloc_device(&commitb_dev_, (size_t) S * CB * 4)) {
+        err = "verify: the batch commit dma rows do not fit";
+        return false;
+    }
+    if (batch_dma_)   // alloc_device accounts these bytes in the process's device total, as the arena above does
+        std::fprintf(stderr, "xestrata verify: batch commit doorbell = dma (%lld B of device rows per window)\n",
+                     (long long) (S * CB * 4));
     slots_ = slots;
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
     slot_bias_dev_.assign(slots.size(), nullptr);
@@ -3588,9 +3616,15 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
     if (!strata::gpu::begin_capture(cs_)) { err = "verify: begin batch commit capture failed"; return false; }    bool ok = true;
     try {
-        for (int t = 0; t < S; ++t)
-            if (t == 0 || rows[t] != rows[t - 1])
-                copy_i32_from_mapped(commitb_ + (size_t) rows[t] * CB, m_commitb_ + (size_t) rows[t] * CB, CB, cs_);
+        // the commit rows. mapped mode (default): the graph's own first kernel volatile-reads the host's staging - the
+        // hop this board fails. dma mode: nothing to record for the hop, because dma_commit_rows() enqueued the
+        // queue/DMA copy of the same rows on cs_ right before this graph launched, and the queue's in-order semantics
+        // put that copy ahead of every command recorded here (the same ordering the launch of a captured graph gets).
+        if (!batch_dma_)
+            for (int t = 0; t < S; ++t)
+                if (t == 0 || rows[t] != rows[t - 1])
+                    copy_i32_from_mapped(commitb_ + (size_t) rows[t] * CB, m_commitb_ + (size_t) rows[t] * CB, CB, cs_);
+        int32_t* const cbase = batch_dma_ ? commitb_dev_ : commitb_;   // every reader below takes its rows from here
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         for (int64_t l = lb_; l < le_ && ok; ++l) {
@@ -3603,7 +3637,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     const int first = t;
                     while (t < S && rows[t] == rows[first]) ++t;
                     SessionState& sx = *slots_[(size_t) rows[first]];
-                    const int32_t* keep = commitb_ + (size_t) rows[first] * CB;
+                    const int32_t* keep = cbase + (size_t) rows[first] * CB;
                     float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                     gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C, (int) C, keep, cs_);
@@ -3632,10 +3666,10 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                     for (int u = first; u < t; ++u)
                         native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + u) * ID,
-                                                  commitb_ + (size_t) rows[first] * CB + 2 + (u - first), 0,
+                                                  cbase + (size_t) rows[first] * CB + 2 + (u - first), 0,
                                                   (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(), cs_);
                     if (st.twindex != nullptr && st.twindex_layer >= 0)
-                        st.twindex->compress_steps(st.twindex_layer, commitb_ + (size_t) rows[first] * CB + 2, 1,
+                        st.twindex->compress_steps(st.twindex_layer, cbase + (size_t) rows[first] * CB + 2, 1,
                                                    t - first, st.max_cells, cs_);
                 }
                 ++qsa_index;
@@ -3646,7 +3680,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 const int first = t;
                 while (t < S && rows[t] == rows[first]) ++t;
                 copy_indexed(slots_[(size_t) rows[first]]->ple_hist, hist_snap_ + (size_t) first * HS, HS,
-                             commitb_ + (size_t) rows[first] * CB + 1, HS, cs_);
+                             cbase + (size_t) rows[first] * CB + 1, HS, cs_);
             }
     } catch (const std::exception& e) {
         err = std::string("verify batch commit: ") + e.what();
@@ -3828,6 +3862,24 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     return true;
 }
 
+// The dma doorbell's single host->device hop (XESTRATA_BATCH_DOORBELL=dma; a no-op in the default mapped mode).
+// Callers write the pinned staging rows, fence the host's own stores (commit_slot_prefixes already does), and launch
+// a commit graph on cs_.  Enqueueing this copy on that same queue between the two is all the ordering it needs: an
+// in-order SYCL/Level-Zero queue runs it before every command of the graph launched after it, and the graph's readers
+// then plain-load commitb_dev_ in the device address space - the coherence domain this board is healthy in.  The copy
+// is a DMA engine read of pinned host memory, the direction the expert streaming does all day, so it does not need the
+// running-kernel visibility win_.segmented() found missing.  It copies the whole staging region (slots x CB int32,
+// a few hundred bytes): one queue item per wake, whatever rows this window touched.
+bool Verifier::dma_commit_rows(std::string& err) {
+    if (!batch_dma_) return true;
+    const size_t bytes = (size_t) slots_.size() * (size_t) (2 + max_t_) * sizeof(int32_t);
+    if (!strata::gpu::copy_async(commitb_dev_, h_commitb_, bytes, cs_, "batch commit rows")) {
+        err = std::string("verify: batch commit dma copy: ") + strata::gpu::last_error();
+        return false;
+    }
+    return true;
+}
+
 bool Verifier::commit_slots(std::string& err) {
     std::vector<int> keep(slots_.size(), 0);
     for (int t = 0; t < last_t_; ++t) ++keep[(size_t) last_rows_[t]];
@@ -3854,6 +3906,7 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
         for (int j = 0; j < max_t_; ++j) c[2 + j] = j < n ? (int32_t) last_pos_b_[first + j] : -1;
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!dma_commit_rows(err)) return false;   // dma mode: the rows cross ahead of the graph (mapped mode: no-op)
     if (!strata::gpu::graph_launch(commit_bm_[batch_key(last_rows_, S, row_base_)], cs_) ||
         !strata::gpu::stream_sync(cs_)) {
         err = std::string("verify: batch commit: ") + strata::gpu::last_error();
@@ -3889,8 +3942,12 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
     // the commit right behind the window: every row of a batch window is kept
-    if (!strata::gpu::graph_launch(exec_bm_[exec_batch_key(rows, S, base, last_batch_below_bound_)], cs_) ||
-        !strata::gpu::graph_launch(commit_bm_[batch_key(rows, S, base)], cs_)) {
+    if (!strata::gpu::graph_launch(exec_bm_[exec_batch_key(rows, S, base, last_batch_below_bound_)], cs_)) {
+        err = std::string("verify: batch launch: ") + strata::gpu::last_error();
+        return false;
+    }
+    if (!dma_commit_rows(err)) return false;   // dma mode: queued behind the window, ahead of the commit graph
+    if (!strata::gpu::graph_launch(commit_bm_[batch_key(rows, S, base)], cs_)) {
         err = std::string("verify: batch launch: ") + strata::gpu::last_error();
         return false;
     }
@@ -3914,6 +3971,13 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
 bool Verifier::init_deferred_commit(int rows, std::string& err) {
     const OnDevice on_device(device_);
     if (slots_.empty()) { err = "verify: init_deferred_commit before init_slots"; return false; }
+    if (batch_dma_) {
+        // XESTRATA_PIPED_MTP commits through its own mapped staging (h_commitd_, capture_deferred's copy_i32_from_mapped).
+        // This spike swapped only the commit_bm_ rows, so a dma window with a deferred commit would keep the hop this
+        // board cannot do; refuse the combination instead of half-swapping it.
+        err = "verify: XESTRATA_BATCH_DOORBELL=dma does not cover XESTRATA_PIPED_MTP's deferred commit rows";
+        return false;
+    }
     if (rows < 1) { err = "verify: init_deferred_commit needs at least one row"; return false; }
     const ModelGeometry& g = *g_;
     const uint64_t R = (uint64_t) rows, C = (uint64_t) g.ssm_conv_channels, HV = (uint64_t) g.ssm_v_heads;
