@@ -106,6 +106,24 @@ RES_ARG=""; [ -n "$RIE_KV_RESIDENT" ] && RES_ARG=",
 RIE_VRAM_RESERVE_MIB="${RIE_VRAM_RESERVE_MIB:-}"  # empty: engine default (a 32nd of memory)
 VRAM_ARG=""; [ -n "$RIE_VRAM_RESERVE_MIB" ] && VRAM_ARG=",
     \"--vram-reserve-mib\", \"$RIE_VRAM_RESERVE_MIB\""
+# Drafter lever for the off/mtp/dflash2 comparison (operator 2026-12-13).
+# Default "mtp" reproduces every number measured to date.  The engine's own
+# fallback (generate.cpp: --draft dflash2 that cannot load degrades to mtp,
+# --draft-fallback mtp loads the MTP beside a DFlash2 pack) is what makes the
+# experimental arm safe to run.  "--mtp" stays in every arm: the engine
+# clears it itself for --draft off, so memory accounting stays uniform.
+RIE_DRAFT="${RIE_DRAFT:-mtp}"
+RIE_DFLASH_PACK="${RIE_DFLASH_PACK:-}"
+RIE_DRAFT_TAP="${RIE_DRAFT_TAP:-}"  # e.g. block-input; only images carrying the Qwen4 DFlash2 port take it
+case "$RIE_DRAFT" in
+  off)     DRAFT_LINE="\"--draft\", \"off\"" ;;
+  mtp)     DRAFT_LINE="\"--draft\", \"mtp\"" ;;
+  dflash2)
+    [ -n "$RIE_DFLASH_PACK" ] || { echo "rie: RIE_DRAFT=dflash2 needs RIE_DFLASH_PACK"; exit 1; }
+    TAP_ARG=""; [ -n "$RIE_DRAFT_TAP" ] && TAP_ARG=", \"--draft-tap\", \"$RIE_DRAFT_TAP\""
+    DRAFT_LINE="\"--draft\", \"dflash2\", \"--draft-model\", \"$RIE_DFLASH_PACK\", \"--draft-fallback\", \"mtp\"${TAP_ARG}" ;;
+  *)       echo "rie: RIE_DRAFT must be off|mtp|dflash2"; exit 1 ;;
+esac
 cat > "$RIE_CFG" <<EOF
 {
   "exe": "$ENG/xestrata-engine",
@@ -117,7 +135,7 @@ cat > "$RIE_CFG" <<EOF
     "--expert-cache", "$RIE_EXPERT_CACHE",
     "--prefill", "$RIE_PREFILL", "--spec", "auto", "--spec-min-p", "0.5",
     "--mtp", "$RIE_MTP",
-    "--draft", "mtp",
+    ${DRAFT_LINE},
     "--kv", "$RIE_KV",
     "--max-context", "$RIE_MAXCTX"${RES_ARG}${VRAM_ARG}
   ],
