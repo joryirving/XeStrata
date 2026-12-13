@@ -102,13 +102,17 @@ def quant_q4_0(w):
     return out.tobytes()
 
 
-def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False,
-         source="incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744"):
+def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False, source=None):
     """Write the engine's runtime file for the drafter in `st_path` (+ its config.json). Returns the bytes written.
-    `source`: the repository and revision the index names (a cfg line, so a pack's bytes are those of its source)."""
+    `source`: the repository and revision the index names (a cfg line, so a pack's bytes are those of its source);
+    default: named by the shape (the Qwen4-35B-A3B drafter is RadixArk's, everything else Flash-Next's)."""
     with open(cfg_path, encoding="utf-8") as fh:
         cfg = json.load(fh)
     dc = cfg["dflash_config"]
+    if source is None:
+        source = ("RadixArk/Qwen4-35B-A3B-Dflash2"
+                  if cfg.get("hidden_size") == 2048 and dc.get("target_layer_ids") == [19, 23, 27, 31, 35]
+                  else "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744")
     f = SafeTensors(st_path)
     tensors = []
     blobs = []
