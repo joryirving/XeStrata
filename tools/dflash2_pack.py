@@ -272,10 +272,17 @@ def main():
         return
     flags = ("--q4_0", "--q4_0-selector")
     args = [a for a in sys.argv[1:] if a not in flags]
+    source = None
+    if "--source" in args:                      # name the pack's real origin (a cfg line: it is in the bytes)
+        i = args.index("--source")
+        if i + 1 >= len(args):
+            sys.exit(__doc__)
+        source, args = args[i + 1], args[:i] + args[i + 2:]
     if len(args) < 3:
         sys.exit(__doc__)
     pack(*args[:3], q4="--q4_0" in sys.argv[1:] or "--q4_0-selector" in sys.argv[1:],
-         q4_selector="--q4_0-selector" in sys.argv[1:])
+         q4_selector="--q4_0-selector" in sys.argv[1:],
+         **({"source": source} if source else {}))
 
 
 if __name__ == "__main__":
