@@ -3872,6 +3872,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
 // a few hundred bytes): one queue item per wake, whatever rows this window touched.
 bool Verifier::dma_commit_rows(std::string& err) {
     if (!batch_dma_) return true;
+    // the staging rows were written with plain stores; put them globally ordered before the copy is handed to the
+    // queue (the mapped path needs no fence: its kernel's volatile loads are the synchronisation, and it stays as it was)
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     const size_t bytes = (size_t) slots_.size() * (size_t) (2 + max_t_) * sizeof(int32_t);
     if (!strata::gpu::copy_async(commitb_dev_, h_commitb_, bytes, cs_, "batch commit rows")) {
         err = std::string("verify: batch commit dma copy: ") + strata::gpu::last_error();
