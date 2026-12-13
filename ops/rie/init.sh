@@ -106,6 +106,13 @@ RES_ARG=""; [ -n "$RIE_KV_RESIDENT" ] && RES_ARG=",
 RIE_VRAM_RESERVE_MIB="${RIE_VRAM_RESERVE_MIB:-}"  # empty: engine default (a 32nd of memory)
 VRAM_ARG=""; [ -n "$RIE_VRAM_RESERVE_MIB" ] && VRAM_ARG=",
     \"--vram-reserve-mib\", \"$RIE_VRAM_RESERVE_MIB\""
+# Prefill borrow lever (TTFT investigation 2026-12-13): the batched prompt path
+# borrows expert-cache slots for its staging buffers and refills them after
+# (~180 ms on every batched read, short or long). "1" adds --no-prefill-borrow
+# (prefill keeps its own buffers; costs VRAM we have to spare, may change
+# long-prompt throughput) so the refill cost can be A/B'd live. Empty = borrow.
+RIE_NO_PREFILL_BORROW="${RIE_NO_PREFILL_BORROW:-}"
+BORROW_ARG=""; [ -n "$RIE_NO_PREFILL_BORROW" ] && BORROW_ARG=", \"--no-prefill-borrow\""
 # Drafter lever for the off/mtp/dflash2 comparison (operator 2026-12-13).
 # Default "mtp" reproduces every number measured to date.  The engine's own
 # fallback (generate.cpp: --draft dflash2 that cannot load degrades to mtp,
@@ -150,7 +157,7 @@ cat > "$RIE_CFG" <<EOF
     "--mtp", "$RIE_MTP",
     ${DRAFT_LINE},
     "--kv", "$RIE_KV",
-    "--max-context", "$RIE_MAXCTX"${RES_ARG}${VRAM_ARG}
+    "--max-context", "$RIE_MAXCTX"${RES_ARG}${VRAM_ARG}${BORROW_ARG}
   ],
   "cwd": "/data/rie/state",
   "log": "$RIE_DATA/engine.log",
