@@ -7,6 +7,7 @@
 // rows with the same kernels, so the rebuilt K/V bytes are those of the original update.
 #include "strata/core/dflash2.hpp"
 
+#include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
@@ -236,6 +237,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     std::string index(hdr[2], ' ');
     if (std::fread(index.data(), 1, hdr[2], f.get()) != hdr[2]) { err = "dflash2: the pack's index is cut short"; return false; }
     const long data_off = 12 + (long) hdr[2];
+    int conv_kernel = 2, block = kRows, top_k = strata::kernels::kDf2TopK;
     uint64_t total = 0;
     for (size_t i = 0; i < index.size();) {
         const size_t j = index.find('\n', i);
@@ -256,12 +258,19 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             else if (key == "window") ok = read_int(c, window_);
             else if (key == "rope_theta") ok = read_float(c, theta_);
             else if (key == "eps") ok = read_float(c, eps_);
+            else if (key == "conv_kernel") ok = read_int(c, conv_kernel);
+            else if (key == "block") ok = read_int(c, block);
+            else if (key == "top_k") ok = read_int(c, top_k);
             else if (key == "conv_group") ok = read_int(c, group_);
             else if (key == "rank") ok = read_int(c, rank_);
             else if (key == "mask_token") ok = read_int(c, mask_token_);
             else if (key == "vocab") ok = read_int(c, vocab_);
             else if (key == "taps") ok = read_int_list(c, taps_);
         } else if (read_tensor_line(line, a, b, v)) {
+            if (v[0] < 1 || v[0] > INT_MAX || v[1] < 1 || v[1] > INT_MAX || v[2] < 0 || v[2] % 16 || v[3] <= 0) {
+                err = std::string("dflash2: invalid tensor dimensions or offset for ") + a;
+                return false;
+            }
             Tensor t;
             t.name = a; t.dtype = b; t.rows = v[0]; t.cols = v[1]; t.off = (uint64_t) v[2]; t.bytes = (uint64_t) v[3];
             tensors_.push_back(t);
@@ -275,24 +284,99 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             return false;
         }
     }
-    // what the kernels take (kernels/dflash2.hpp): 32 query and 8 K/V heads of 128, a rank-256 selector, products of
-    // a multiple of 512 inputs, a hidden of at most 4096 (df2_conv_rms_quant), at most 8 layers (the rings), and the
-    // whole vocabulary in one top-k (4096 x kDf2TopBlocks).  The three drafters (Qwen3.8-Flash-Next 2560, GLM-5.3-Flash
-    // 4096, Qwen3.6-35B-A3B 2048) are all of this shape.
-    const char* bad = tensors_.empty() ? "no tensors"
-                    : NH_ != 32 || NKV_ != 8 || HD_ != 128 ? "not 32 query and 8 K/V heads of 128"
+    auto sorted_taps = taps_;
+    std::sort(sorted_taps.begin(), sorted_taps.end());
+    if ((!sorted_taps.empty() && sorted_taps.front() < 0) ||
+        std::adjacent_find(sorted_taps.begin(), sorted_taps.end()) != sorted_taps.end()) {
+        err = "dflash2: target tap layers must be distinct and nonnegative";
+        return false;
+    }
+    // what the kernels take (kernels/dflash2.hpp): 128-wide heads whose query heads come in whole groups of four
+    // shared by the K/V heads (32 q / 8 kv on Flash-Next, 16 q / 2 kv on the Qwen4-35B-A3B drafter: upstream
+    // 61c21fece), a rank-256 selector, products of a multiple of 512 inputs, a hidden of at most 4096
+    // (df2_conv_rms_quant), a grouped dynamic conv of two taps, at most 8 layers (the rings), and the whole
+    // vocabulary in one top-k (4096 x kDf2TopBlocks).  The three drafters (Qwen3.8-Flash-Next 2560, GLM-5.3-Flash
+    // 4096, Qwen3.6-35B-A3B 2048) and Qwen4's are all of this shape.
+    const char* bad = tensors_.empty() || taps_.empty() ? "no tensors or no taps"
+                    : L_ < 1 || L_ > 8 ? "more layers than the rings take"
+                    : HD_ != strata::kernels::kDf2Hd ? "a head width other than 128"
+                    : NH_ < 4 || NH_ % 4 || NKV_ < 1 || (NH_ / 4) % NKV_ || (int64_t) NH_ + NKV_ > 65535
+                        ? "query heads that do not divide into the K/V heads in whole groups of four"
                     : rank_ != 256 ? "a selector rank other than 256"
                     : N_ < 512 || N_ > 4096 || N_ % 512 != 0 ? "a hidden size the kernels do not take"
-                    : I_ <= 0 || I_ % 512 != 0 ? "an FFN width the kernels do not take"
-                    : group_ != 16 ? "a conv group other than 16"
-                    : L_ < 1 || L_ > 8 ? "more layers than the rings take"
-                    : window_ + 16 > kRing ? "a window longer than the ring"
-                    : taps_.empty() || (taps_.size() * (size_t) N_) % 512 != 0 ? "no taps"
-                    : vocab_ > (int64_t) 4096 * strata::kernels::kDf2TopBlocks ? "a vocabulary larger than the top-k takes"
+                    : I_ <= 0 || I_ > INT_MAX / 2 || I_ % 512 != 0 ? "an FFN width the kernels do not take"
+                    : group_ <= 0 || N_ % group_ || conv_stride() % 16 ? "a convolution group the kernels do not take"
+                    : window_ < 1 || window_ + 16 > kRing ? "a window longer than the ring"
+                    : conv_kernel != 2 || block != kRows || top_k != strata::kernels::kDf2TopK
+                        ? "a convolution kernel, block or selector top-k the kernels do not take"
+                    : vocab_ <= 0 || vocab_ > (int64_t) 4096 * strata::kernels::kDf2TopBlocks
+                        ? "a vocabulary the top-k does not take"
+                    : mask_token_ < 0 || mask_token_ >= vocab_ ? "a mask token outside the vocabulary"
+                    : (taps_.size() * (size_t) N_) % 512 != 0 ? "taps the fc does not take"
                     : nullptr;
     if (bad != nullptr) {
         err = std::string("dflash2: the pack's shape is not one this engine's kernels take: ") + bad;
         return false;
+    }
+    // Check the index before uploading or capturing: the GEMMs take their dimensions from the weight tensors while
+    // their destination buffers are sized from the pack geometry (upstream 61c21fece).
+    try {
+        auto matrix = [&](const std::string& name, int rows, int cols) {
+            const Tensor& t = find(name);
+            if ((t.dtype != "q8_0" && t.dtype != "q4_0") || t.rows != rows || t.cols != cols)
+                throw std::runtime_error("dflash2: unexpected matrix shape or type for " + name);
+        };
+        auto vector = [&](const std::string& name, int elements) {
+            const Tensor& t = find(name);
+            if (t.dtype != "f32" || t.rows * t.cols != elements)
+                throw std::runtime_error("dflash2: unexpected float tensor shape or type for " + name);
+        };
+        for (const Tensor& t : tensors_) {
+            const bool quant = t.dtype == "q4_0" || t.dtype == "q8_0";
+            const uint64_t ne = (uint64_t) t.rows * t.cols;
+            const bool book = t.name.find("_codebook") != std::string::npos;
+            if ((quant && !book && (t.cols % 512 || t.rows % 16)) ||
+                (quant && t.cols % 32) ||
+                t.bytes != (quant ? ne / 32 * (t.dtype == "q4_0" ? 18 : 34) : ne * (t.dtype == "bf16" ? 2 : 4)))
+                throw std::runtime_error("dflash2: invalid storage size or tile shape for " + t.name);
+        }
+        matrix("fc.weight", N_, (int) taps_.size() * N_);
+        vector("hidden_norm.weight", N_);
+        vector("norm.weight", N_);
+        for (int l = 0; l < L_; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            for (const char* conv : {"attention_conv.", "mlp_conv."}) {
+                matrix(p + conv + "kernel_projection.weight", conv_stride(), N_);
+                vector(p + conv + "base_kernel", 4 * N_);
+            }
+            vector(p + "input_layernorm.weight", N_);
+            vector(p + "post_attention_layernorm.weight", N_);
+            vector(p + "self_attn.q_norm.weight", HD_);
+            vector(p + "self_attn.k_norm.weight", HD_);
+            matrix(p + "self_attn.q_proj.weight", NH_ * HD_, N_);
+            matrix(p + "self_attn.k_proj.weight", NKV_ * HD_, N_);
+            matrix(p + "self_attn.v_proj.weight", NKV_ * HD_, N_);
+            matrix(p + "self_attn.o_proj.weight", N_, NH_ * HD_);
+            matrix(p + "mlp.gate_proj.weight", I_, N_);
+            matrix(p + "mlp.up_proj.weight", I_, N_);
+            matrix(p + "mlp.down_proj.weight", N_, I_);
+        }
+        matrix("candidate_selector.hidden_projection.weight", rank_, N_);
+        const auto& pred = find("candidate_selector.predecessor_codebook");
+        const auto& succ = find("candidate_selector.successor_codebook");
+        if ((pred.dtype != "bf16" && pred.dtype != "q4_0") || pred.dtype != succ.dtype ||
+            pred.rows != vocab_ || succ.rows != vocab_ || pred.cols != rank_ || succ.cols != rank_)
+            throw std::runtime_error("dflash2: the selector codebooks disagree with the pack geometry");
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    // the block attention mode: XESTRATA_DF2_ATTN_MODE=causal|noncausal over the geometry default, which follows
+    // the head family (the Qwen4-35B-A3B drafter, 16 query and 2 K/V heads, reads its block causally).
+    {
+        const char* mode = strata::env_get("DF2_ATTN_MODE");
+        causal_attn_ = strata::core::dflash2_causal_attention(
+            mode ? mode : "", NH_ == 16 && NKV_ == 2 ? "q4_lite" : "flash_next");
     }
     in_max_ = std::max({(int) taps_.size() * N_, I_, NH_ * HD_, N_});
     if (cs_ == nullptr) cs_ = strata::gpu::stream_create();
@@ -362,10 +446,10 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&xqp_, (size_t) in_max_ * capacity_rows_ + 4096) && dev(&xdp_, (size_t) in_max_ / 32 * capacity_rows_ + 64) &&
               dev(&xqc_, (size_t) in_max_ * capacity_rows_ + 4096) && dev(&xdc_, (size_t) in_max_ / 32 * capacity_rows_ + 64) &&
               dev(&fcy_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) &&
-              dev(&xn_, B * N_) && dev(&dyn_, B * (size_t) (N_ / 4)) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) &&
+              dev(&xn_, B * N_) && dev(&dyn_, B * (size_t) conv_stride()) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) &&
               dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) && dev(&kblk_, B * NKV_ * HD_) && dev(&o_, B * N_) &&
               dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
-              dev(&part_, (size_t) strata::kernels::kDf2PartChunks * 8 * capacity_rows_ * 4 * 130) && dev(&fn_, B * N_) &&
+              dev(&part_, (size_t) strata::kernels::kDf2PartChunks * (NH_ / 4) * capacity_rows_ * 4 * 130) && dev(&fn_, B * N_) &&
               dev(&topval_, (size_t) (capacity_rows_ - 1) * 16) && dev(&toptok_, (size_t) (capacity_rows_ - 1) * 16) &&
               dev(&hsel_, (size_t) (capacity_rows_ - 1) * rank_) &&
               dev(&topscratch_, (size_t) (capacity_rows_ - 1) * strata::kernels::kDf2TopBlocks * strata::kernels::kDf2TopK * 2) &&
@@ -776,7 +860,7 @@ bool Dflash2Drafter::record_block(std::string& err) {
     try {
     const int B = block_rows_;
     const int drafts = std::min(ndraft_, B - 1);
-    const int dyn_w = N_ / 4;   // a row's two convolutions' kernels: [prepare, finish] x [2 taps] x N / 16 groups
+    const int dyn_w = conv_stride();   // a row's two convolutions' kernels: [prepare, finish] x [2 taps] x N / group_
     if (!embed_rows(err)) return false;
     df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, cs_);
     for (int l = 0; l < L_; ++l) {
@@ -794,7 +878,7 @@ bool Dflash2Drafter::record_block(std::string& err) {
         df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_,
                          kblk_, B, NH_, NKV_, eps_, cs_);
         df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, cs_, tag_,
-                      d_meta_ + 18, B);
+                      d_meta_ + 18, B, NH_, NKV_, causal_attn_);
         if (!gemm({op.c_str()}, {o_}, B, xqp_, xdp_, err)) return false;
         df2_conv_rms_quant(o_, dyn_ + dyn_w / 2, dyn_w, base_a + (ptrdiff_t) 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_,
                            B, N_, group_, eps_, xqp_, xdp_, cs_);

@@ -50,12 +50,15 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
                  float* kring, float* vring, int slots, int rows, int heads, float eps, void* stream,
                  int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 
-/// Attention of the block's `rows` query rows (8 or 16; q [rows][32][128]) over the context ring and the block's
-/// own keys (kblk, vblk [rows][8][128]). Each row sees the whole block and the ring within `window` positions.
-/// Partials are [kDf2PartChunks][8][rows * 4][130]. The output is planar quantized [rows][4096].
+/// Attention of the block's `rows` query rows (8 or 16; q [rows][q_heads][128]) over the context ring and the
+/// block's own keys (kblk, vblk [rows][kv_heads][128]). Each row sees the ring within `window` positions; with
+/// `causal` a row also sees only the block keys at its row or below (Qwen4's drafter; upstream 61c21fece).
+/// Four contiguous query heads share each key tile. Partials are [kDf2PartChunks][q_heads / 4][rows * 4][130].
+/// The output is planar quantized [rows][q_heads * 128].
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk,
                    const int32_t* anchor_pos, int ring_slots, int window, float* part, void* xq, float* xd,
-                   void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, int rows = 8);
+                   void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, int rows = 8,
+                   int q_heads = kDf2Kv * kDf2Gqa, int kv_heads = kDf2Kv, bool causal = false);
 /// The same attention, returning eight FP32 rows [8][4096] instead of quantizing them. The output can feed
 /// a weight format with its own activation quantizer. The rings, block keys and partials have the same layout.
 void df2_attention_f32(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk,

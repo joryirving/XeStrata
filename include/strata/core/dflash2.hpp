@@ -166,6 +166,11 @@ public:
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int64_t vocab() const { return vocab_; }
     int n_embd() const { return N_; }
+    int n_layers() const { return L_; }
+    int n_kv_heads() const { return NKV_; }
+    /// The block attention this pack's geometry resolves to (XESTRATA_DF2_ATTN_MODE, else the head family:
+    /// Qwen4's 16 q / 2 kv drafters read causally, the Flash-Next family non-causally).
+    bool causal_attention() const { return causal_attn_; }
     int mask_token() const { return mask_token_; }
     const std::vector<int>& tap_layers() const { return taps_; }
     int device() const { return device_; }
@@ -180,6 +185,8 @@ public:
 private:
     struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     const Tensor& find(const std::string& name) const;
+    /// A row's dynamic conv kernels: two convolutions of two taps each, one weight per N / group_ group.
+    int conv_stride() const { return 4 * (N_ / group_); }
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
     /// The matrices of one launch (1..3, same input width) times the planar activations xq / xd (ncols columns).
     bool gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols,
@@ -211,6 +218,7 @@ private:
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256,
         mask_token_ = 0;
     int in_max_ = 12800;            ///< the widest product input (the taps' fc, the FFN's down, the attention's o)
+    bool causal_attn_ = false;      ///< the block attention mode resolved at load (see causal_attention())
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
     int64_t vocab_ = 0;
