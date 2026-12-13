@@ -460,6 +460,7 @@ void Verifier::taps_off() {
     if (cs_) strata::gpu::stream_sync(cs_);
     tap_req_.clear();
     tap_layers_.clear();
+    tap_block_ = false;
     std::fill(tap_slot_.begin(), tap_slot_.end(), -1);
     for (auto& e : exec_)
         if (e) { strata::gpu::graph_destroy(e); e = nullptr; }
@@ -787,18 +788,21 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the stage's layer range or its hand-off buffers are wrong";
         return false;
     }
-    // the DFlash2 drafter's taps (set_taps): this stage's share of the layers, below the last
+    // the DFlash2 drafter's taps (set_taps): this stage's share of the layers.  A block-input tap id names the
+    // NEXT block: its rows are captured as that layer's input (layer id + 1, upstream 61c21fece).
     tap_layers_.clear();
     tap_slot_.assign((size_t) g.n_layers, -1);
     std::fill_n(exec_tw_, strata::kernels::kWindowMaxT + 1, int8_t{-1});
     std::fill_n(exec_res_tw_, strata::kernels::kWindowMaxT + 1, int8_t{-1});
     use_tw_ = false;
     qsa_below_bound_ = false;
-    for (int l : tap_req_)
-        if (l >= lb_ && l < le_ && l < g.n_layers - 1) {
-            tap_slot_[(size_t) l] = (int) tap_layers_.size();
-            tap_layers_.push_back(l);
+    for (int l : tap_req_) {
+        const int cap = tap_block_ ? l + 1 : l;
+        if (l >= 0 && cap >= lb_ && cap < le_ && cap < g.n_layers - (tap_block_ ? 0 : 1)) {
+            tap_slot_[(size_t) cap] = (int) tap_layers_.size();
+            tap_layers_.push_back(cap);
         }
+    }
     qsa_sel_layers_.clear();
     qsa_sel_slot_.assign((size_t) g.n_layers, -1);
     for (int l : qsa_sel_req_)
@@ -1286,6 +1290,15 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             }
         };
         gr_read_group(0, pending, inj2_, inj_);
+        // the DFlash2 block-input tap: this block's input (the hyper-connection read's mixed rows), taken before
+        // the attention half consumes it; a looped core taps only its final pass (upstream 61c21fece)
+        if (tap_block_ && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
+            strata::kernels::flash_loop::tap_pass(stp, la, bypass_loaded_)) {
+            const int64_t nt = (int64_t) tap_layers_.size();
+            strata::kernels::df2_tap_rows(mixed_ + (size_t) tb * N,
+                                          tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
+                                          nt * N, N, 1, n, cs);
+        }
         // the read wrote mixed's q8_1 into xq_ itself (STRATA_HC_Q8's 32-column up)
         const bool mixed_q8 = wd[0]->hc_q8 != nullptr && wu[0]->hc_q8 != nullptr && fused_gr_q8_fuse();
         stamp(l, 1, grp);
@@ -2171,8 +2184,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
         }
         // the DFlash2 tap: a looped core taps only its final pass; the write has landed in R when a control vector
-        // applied it or the step materialized (LoopCD included), else it is pending and the tap applies it itself
-        if (!tap_layers_.empty() && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
+        // applied it or the step materialized (LoopCD included), else it is pending and the tap applies it itself;
+        // block-input taps were taken at the half's read instead
+        if (!tap_block_ && !tap_layers_.empty() && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
             strata::kernels::flash_loop::tap_pass(stp, la, bypass_loaded_)) {
             const int64_t nt = (int64_t) tap_layers_.size();
             float* dst = tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N;

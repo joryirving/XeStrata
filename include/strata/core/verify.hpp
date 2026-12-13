@@ -306,9 +306,11 @@ public:
         lb_ = layer_begin; le_ = layer_end; hand_in_ = handoff_in; hand_out_ = handoff_out;
     }
     /// The DFlash2 drafter's taps: the completed output (the mean of the hyper-connection streams) of these layers,
-    /// gathered for every window row into tap_dev() ([T][ntap][n_embd]).  Only the layers this stage runs below the
-    /// last are kept.  Set before init; empty (the default) allocates nothing and records nothing.
-    void set_taps(const std::vector<int>& layers) { tap_req_ = layers; }
+    /// or with `block_input` the block INPUT of the layer AFTER each tap id (the read's mixed rows, Qwen4's drafter:
+    /// upstream 61c21fece), gathered for every window row into tap_dev() ([T][ntap][n_embd]).  Only the layers this
+    /// stage runs are kept (an output tap stays below the last).  Set before init; empty (the default) allocates
+    /// nothing and records nothing.
+    void set_taps(const std::vector<int>& layers, bool block_input = false) { tap_req_ = layers; tap_block_ = block_input; }
     /// The taps off after init (the start's measurement released DFlash2): the window graphs, captured with the tap
     /// kernels, are dropped and captured again without them on their next use.
     void taps_off();
@@ -656,6 +658,7 @@ private:
     bool prepare_twindex_graph(int T, int64_t pos0, bool res, std::string& err);
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
     std::vector<int> tap_req_, tap_layers_;   ///< set_taps: the DFlash2 drafter's tap layers (this stage's share)
+    bool tap_block_ = false;         ///< set_taps: block-input taps (the block input of the layer after each id)
     std::vector<int> tap_slot_;          ///< layer -> its tap index (-1: not tapped)
     float* tap_dev_ = nullptr;           ///< [max_t][ntap][n_embd], the window's taps (null: none)
     std::vector<int> qsa_sel_req_, qsa_sel_layers_;  ///< set_qsa_sel_taps: DFly2-KV target QSA layers

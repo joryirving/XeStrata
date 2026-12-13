@@ -1490,6 +1490,7 @@ void Prefill::taps_off() {
     tap_layers_.clear();
     tap_local_.clear();
     std::fill(tap_slot_.begin(), tap_slot_.end(), -1);
+    tap_block_ = false;
     tap_cap_ = tap_alloc_ = 0;
     on_taps = nullptr;
 }
@@ -2307,14 +2308,18 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         err = "prefill: the stage's layer range is wrong";
         return false;
     }
-    // the DFlash2 drafter's taps (set_taps): this stage's share of the layers, below the last
+    // the DFlash2 drafter's taps (set_taps): this stage's share of the layers.  A block-input tap id names the
+    // NEXT block: its rows are captured as that layer's input (layer id + 1, upstream 61c21fece); an output tap
+    // stays below the last layer (its completed output, not the post-norm).
     tap_local_.clear();
     tap_slot_.assign((size_t) g.n_layers, -1);
-    for (int l : tap_layers_)
-        if (l >= stage_lb_ && l < stage_le_ && l < g.n_layers - 1) {
-            tap_slot_[(size_t) l] = (int) tap_local_.size();
-            tap_local_.push_back(l);
+    for (int l : tap_layers_) {
+        const int cap = tap_block_ ? l + 1 : l;
+        if (l >= 0 && cap >= stage_lb_ && cap < stage_le_ && cap < g.n_layers - (tap_block_ ? 0 : 1)) {
+            tap_slot_[(size_t) cap] = (int) tap_local_.size();
+            tap_local_.push_back(cap);
         }
+    }
     tap_n_ = N;
     if (!tap_local_.empty() && tap_dev_ == nullptr) {
         if (tap_cap_ < 1 || !strata::gpu::alloc_device(&tap_dev_, (size_t) tap_cap_ * tap_local_.size() * N * 4)) {
@@ -3977,6 +3982,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
             }
             return ((h_idx != 0) && !mix_skips) ||
+                   // a block-input tap reads m.mixed as this half's input: materialize it even on the fused paths
+                   (h_idx == 0 && tap_block_ && tap_rows > 0 && l_idx >= 0 && l_idx < (int64_t) tap_slot_.size() &&
+                    tap_slot_[(size_t) l_idx] >= 0) ||
                    (loop_on && (la.has_lora(p_idx, l_idx, strata::kernels::flash_loop::Target::Attn) ||
                                 (!core::is_qsa_layer(g, l_idx)
                                      ? la.has_gdn_lora(p_idx, l_idx)
@@ -4229,6 +4237,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              m.mixed_bf_lo, (int) N);
                     m.gemm.invalidate_iqr_cache();
                 }
+                }
+
+                // the DFlash2 block-input tap: this block's input (the hyper-connection read's mixed rows), taken
+                // before the attention half consumes it; a looped core taps only its final pass (upstream 61c21fece)
+                if (half == 0 && tap_block_ && tap_rows > 0 && l < (int64_t) tap_slot_.size() &&
+                    tap_slot_[(size_t) l] >= 0 && strata::kernels::flash_loop::tap_pass(stp, la, loop_bypass_)) {
+                    strata::kernels::df2_tap_rows(m.mixed + (size_t) tap_t0 * N,
+                                                  tap_dev_ + (size_t) tap_slot_[(size_t) l] * N,
+                                                  (int64_t) tap_local_.size() * N, N, 1, (int) tap_rows, m.cs);
                 }
 
                 bool bo_is_bf16 = false;
@@ -6621,8 +6638,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 }
                 // the DFlash2 tap: this layer's completed output (the GR write has landed), the mean of the streams;
-                // a looped core taps only its final pass
-                if (half == 1 && tap_rows > 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
+                // a looped core taps only its final pass; block-input taps were taken at the half's read instead
+                if (half == 1 && !tap_block_ && tap_rows > 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
                     strata::kernels::flash_loop::tap_pass(stp, la, loop_bypass_)) {
                     strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D,
                                                   tap_dev_ + (size_t) tap_slot_[(size_t) l] * N,
@@ -8090,7 +8107,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                     if (strata::kernels::cvec().covers(l - 1))   // --control-vector-scaled
                         strata::kernels::cvec_apply(m.R, l - 1, T, D, nullptr, 0, nullptr, 0, false, cs);
                     // the DFlash2 tap of layer l - 1: its completed output, the mean of the streams
-                    if (tap_rows > 0 && l - 1 < (int64_t) tap_slot_.size() && tap_slot_[(size_t) (l - 1)] >= 0) {
+                    if (!tap_block_ && tap_rows > 0 && l - 1 < (int64_t) tap_slot_.size() && tap_slot_[(size_t) (l - 1)] >= 0) {
                         strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D,
                                                       tap_dev_ + ((size_t) tap_off * tap_local_.size() +
                                                                   (size_t) tap_slot_[(size_t) (l - 1)]) * N,
@@ -8242,7 +8259,10 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                     if (wu->data == nullptr) wuv.data = core::hc_bf16_view(wu, 1, cs);
                     if (lm_hc_fuse) {
                         const bool wi_ok = (wi->kind == core::WeightKind::Bf16InF32 && wi->data != nullptr);
-                        float* const mixed_out = (half != 0) ? m.mixed : nullptr;
+                        // a block-input tap reads m.mixed as the attention half's input: materialize it on the fused paths too
+                        const bool lm_tap_half0 = tap_block_ && tap_rows > 0 && l < (int64_t) tap_slot_.size() &&
+                                                  tap_slot_[(size_t) l] >= 0;
+                        float* const mixed_out = (half != 0 || lm_tap_half0) ? m.mixed : nullptr;
                         const bool ring_ok =
                             half == 0 && wi_ok && lm_hc_strip_b > 0 && T > lm_hc_strip_b && m.mixed_bf_lo == nullptr &&
                             wdv.kind == core::WeightKind::Bf16InF32 && wdv.data != nullptr &&
@@ -8330,6 +8350,15 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                                  m.mixed_bf_lo, (int) N);
                     }
                     m.gemm.invalidate_iqr_cache();
+                    }
+
+                    // the DFlash2 block-input tap: this block's input (the hyper-connection read's mixed rows)
+                    if (half == 0 && tap_block_ && tap_rows > 0 && l < (int64_t) tap_slot_.size() &&
+                        tap_slot_[(size_t) l] >= 0) {
+                        strata::kernels::df2_tap_rows(m.mixed + (size_t) tap_t0 * N,
+                                                      tap_dev_ + ((size_t) tap_off * tap_local_.size() +
+                                                                  (size_t) tap_slot_[(size_t) l]) * N,
+                                                      (int64_t) tap_local_.size() * N, N, 1, (int) tap_rows, cs);
                     }
                     bool lm_bo_bf16 = false;
                     const bool lm_allow_bo_bf16 = !prefill_fp32_ref_enabled() && !strata::kernels::cvec().covers_block_out(l);
