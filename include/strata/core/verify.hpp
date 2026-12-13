@@ -628,12 +628,6 @@ private:
     size_t slot_hist_cap_ = 0;                       ///< ... and how many int32 fit (grows to the widest window)
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
-    /// XESTRATA_BATCH_DOORBELL=dma (spike, see init_slots): commitb_'s device-resident twin, filled by a queue/DMA
-    /// copy instead of a kernel volatile-reading the host's mapped rows. Null in the default (mapped) mode.
-    int32_t* commitb_dev_ = nullptr;
-    bool batch_dma_ = false;               ///< ... and whether that copy is the batch commit's doorbell (read once, init_slots)
-    /// dma mode only: the copy of the staging rows ahead of a commit graph's launch (mapped mode: a no-op)
-    bool dma_commit_rows(std::string& err);
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;
     int64_t last_pos_b_[strata::kernels::kWindowMaxT] = {};
