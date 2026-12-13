@@ -18,14 +18,19 @@ import string
 import sys
 import time
 import urllib.request
+import uuid
 import zlib
 
 FILLER_ALPHABET = (string.ascii_letters + string.digits + " .,;:!?'-")
+SALT = ""                       # --salt appends a per-process nonce: busts the engine's
+                                # prefix cache so prefill absolutes are honest. Warm-tag
+                                # repeats inflate prefill t/s by >10x (measured 2026-12-13:
+                                # cold ~925 vs repeat 25900 at 11K).
 
 
 def filler(n_chars: int, tag: str) -> str:
     """Deterministic pseudo-random filler (crc32-seeded PRNG: matched prompts across arms)."""
-    seed = zlib.crc32(tag.encode()) | 1
+    seed = zlib.crc32((tag + SALT).encode()) | 1
     alpha = FILLER_ALPHABET.encode()
     na = len(alpha)
     out = bytearray()
@@ -191,7 +196,13 @@ def main():
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--mode", choices=["quick", "full"], default="quick")
     ap.add_argument("--json", default=None)
+    ap.add_argument("--salt", action="store_true",
+                    help="nonce every filler tag: honest COLD prefill absolutes "
+                         "(repeat runs on one pod otherwise hit the prefix cache)")
     a = ap.parse_args()
+    if a.salt:
+        global SALT
+        SALT = "-" + uuid.uuid4().hex[:8]
 
     if a.model is None:
         with urllib.request.urlopen(a.url.rstrip("/") + "/v1/models", timeout=30) as r:
