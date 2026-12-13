@@ -86,6 +86,8 @@ fi
 RIE_EXPERT_CACHE="${RIE_EXPERT_CACHE:-6144}"
 RIE_PREFILL="${RIE_PREFILL:-auto}"
 RIE_KV="${RIE_KV:-int8}"
+# slot count: operator 2026-12-13 prefers 1 unless concurrency proves its keep
+RIE_SLOTS="${RIE_SLOTS:-2}"
 # Per-slot context window. 256K arm (262144): int8 KV ~4.8 GiB/slot at full
 # depth (docs: ~0.6 GiB/32K), allocated lazily; pair with kv-resident streaming
 # if VRAM pressure returns (engine streams overflow KV to pinned host RAM).
@@ -116,7 +118,7 @@ cat > "$RIE_CFG" <<EOF
   "tokenizer": "$RIE_PACK/tokenizer",
   "model_name": "qwen4-35b-a3b-rie",
   "family": "qwen4-35b-a3b",
-  "parallel": 2,
+  "parallel": $RIE_SLOTS,
   "lib_dirs": ["$ENG/lib", "$RIE_DATA/native-libs"]
 }
 EOF
