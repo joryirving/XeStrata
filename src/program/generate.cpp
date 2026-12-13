@@ -625,6 +625,9 @@ struct Options {
     double draft_conf = 0.0;
     std::string draft_rule = "learn";   ///< --draft-rule df2|mtp|learn: a request without a draft= key (--draft auto)
     std::string draft_fallback = "none";   ///< --draft-fallback none|mtp: with --draft dflash2, load the MTP too
+    /// --draft-tap output|block-input: what a DFlash2 pack's tap layers name.  output (the default): the layer's
+    /// completed output.  block-input: the next layer's block input (Qwen4's drafter, upstream 61c21fece).
+    bool draft_tap_block = false;
     int draft_mtp_spec = 0;   ///< --draft-mtp-spec N: the MTP's own window when DFlash2 is the primary (0 = --spec)
     /// --serve, --draft-costs FILE (opt-in; the server passes it with "draft_costs": true): the draft policy's window
     /// costs become a table built on this machine from its requests and then fixed, so the same request gives the same
@@ -835,6 +838,8 @@ void usage() {
                  "                       (0 = the per-device default from the card's expert slots)\n"
                  "  --draft-rule df2|mtp|learn  a request without a draft= key under --draft auto (default learn)\n"
                  "  --draft-fallback none|mtp  with --draft dflash2, load the MTP layer too (default none)\n"
+                 "  --draft-tap output|block-input  what a DFlash2 pack's tap layers name: the layer's completed\n"
+                 "                       output (default), or the next layer's block input (the Qwen4-35B-A3B pack)\n"
                  "  --draft-mtp-spec N   the MTP's own window when DFlash2 is the primary (0 = --spec)\n"
                  "  --draft-costs FILE   --serve: the window costs a table built on this machine from its requests,\n"
                  "                       then fixed (the same request, the same windows on every start); off: live\n"
@@ -3281,6 +3286,14 @@ int main(int argc, char** argv) {
         else if (a == "--draft-conf") o.draft_conf = std::strtod(next("--draft-conf"), nullptr);
         else if (a == "--draft-rule") o.draft_rule = next("--draft-rule");
         else if (a == "--draft-fallback") o.draft_fallback = next("--draft-fallback");
+        else if (a == "--draft-tap") {
+            const std::string v = next("--draft-tap");
+            if (v == "block-input") o.draft_tap_block = true;
+            else if (v != "output") {
+                std::fprintf(stderr, "xestrata generate: --draft-tap wants output or block-input\n");
+                return 2;
+            }
+        }
         else if (a == "--draft-mtp-spec") o.draft_mtp_spec = std::max(0, (int) std::strtol(next("--draft-mtp-spec"), nullptr, 10));
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
@@ -9831,10 +9844,10 @@ int main(int argc, char** argv) {
             arm_share_rule(link_gbps, g, (int64_t) xcache.slots(), pool.workers(), "serve");
         }
         mem_mark("before the prompt path init");
-        if (df2_loaded && !dfly2_mode) sp.set_taps(df2.tap_layers(), 0, 2048);   // tap_first set per request (the prompt's length)
+        if (df2_loaded && !dfly2_mode) sp.set_taps(df2.tap_layers(), 0, 2048, o.draft_tap_block);   // tap_first set per request (the prompt's length)
         // a DFlash2 measured at the start: the measurement's short prompts need a small staging; the window's 2048
         // rows are taken only if it stays
-        else if (df2_deferred && !dfly2_mode) sp.set_taps(df2_shape.taps, 0, kProbeTapRows);
+        else if (df2_deferred && !dfly2_mode) sp.set_taps(df2_shape.taps, 0, kProbeTapRows, o.draft_tap_block);
         if (is_mix) {
             sp.set_mix_loader(&mix_loader);
             if (borrow == nullptr && o.prefill_chunk > 256) {
@@ -10158,10 +10171,10 @@ int main(int argc, char** argv) {
             ver.set_always_publish(true);
         if (df2_loaded) {
             if (dfly2_mode) ver.set_qsa_sel_taps(dfly2.target_kv_layers());
-            else ver.set_taps(df2.tap_layers());
+            else ver.set_taps(df2.tap_layers(), o.draft_tap_block);
         } else if (df2_deferred) {
             if (dfly2_mode) ver.set_qsa_sel_taps(dfly2_shape.target_kv_layers);
-            else ver.set_taps(df2_shape.taps);
+            else ver.set_taps(df2_shape.taps, o.draft_tap_block);
         }
         const uint64_t draft_reserve = use_mtp ? mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
         bool park_head = !small_card_final && !kvg.on && g.n_expert > 0 &&
@@ -12363,7 +12376,8 @@ int main(int argc, char** argv) {
                                                *std::max_element(dfly2_shape.target_kv_layers.begin(),
                                                                  dfly2_shape.target_kv_layers.end()) < g.n_layers)
                                             : (df2_shape.hidden == g.n_embd && df2_shape.vocab == n_vocab &&
-                                               *std::max_element(df2_shape.taps.begin(), df2_shape.taps.end()) < g.n_layers);
+                                               // an output tap, or a block-input tap id, must stay below the last layer
+                                               *std::max_element(df2_shape.taps.begin(), df2_shape.taps.end()) < g.n_layers - 1);
                 std::string e;
                 // measured only where it could stay: for DFlash2, the reserve must stay free beside it; for DFly2-KV,
                 // releasing the MTP returns its VRAM so check post-winner headroom and temporarily borrow VMM chunks
@@ -15052,7 +15066,7 @@ int main(int argc, char** argv) {
                 bool cold = false;
                 const std::vector<int32_t> ids32(ids.begin(), ids.end());
                 df2.begin_request(ids32.data(), n, reread_to > 0 ? 0 : resume, &cold);
-                sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048);
+                sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048, o.draft_tap_block);
             }
             tr("request", n, geni ? 1 : 0);
             if (use_mtp) mtp.set_prompt_len(n);
@@ -18329,7 +18343,7 @@ int main(int argc, char** argv) {
             prefill.set_cpu_pool(&pool);
             arm_share_rule(link_gbps, g, (int64_t) xcache.slots(), pool.workers(), "generate");
         }
-        if (df2_loaded && !dfly2_mode) prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, (int64_t) o.tokens.size() - 2047), 2048);
+        if (df2_loaded && !dfly2_mode) prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, (int64_t) o.tokens.size() - 2047), 2048, o.draft_tap_block);
         if (is_mix) {
             prefill.set_mix_loader(&mix_loader);
             if (borrow == nullptr && o.prefill_chunk > 256) {
@@ -19057,7 +19071,7 @@ int main(int argc, char** argv) {
             ver.set_always_publish(true);
         if (df2_loaded) {
             if (dfly2_mode) ver.set_qsa_sel_taps(dfly2.target_kv_layers());
-            else ver.set_taps(df2.tap_layers());
+            else ver.set_taps(df2.tap_layers(), o.draft_tap_block);
         }
         if (is_mix) ver.set_mix_loader(&mix_loader);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {

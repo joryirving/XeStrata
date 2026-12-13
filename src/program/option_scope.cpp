@@ -23,7 +23,9 @@ namespace {
 // --draft-fallback and --draft-mtp-spec rest on generate.cpp running DFlash2 and the MTP layer together (a static
 // primary with the other as fallback, its own window): the plain engine keeps both loaded but picks one per request
 // by its measured speed (--draft auto, strata/spec/drafter_policy.hpp) and sets the MTP's window with --spec, so the
-// static knobs add nothing there.  --spec-min-p, --vision and --window-hashes are shared (shared_options.hpp).
+// static knobs add nothing there.  --draft-tap names a pack's tap semantics; its block-input form is what the
+// Qwen4-35B-A3B drafter needs beside this engine (its target taps are this model's layer ids).
+// --spec-min-p, --vision and --window-hashes are shared (shared_options.hpp).
 const char* const kQwen38Only[] = {
     "--pack", "--ple-gguf", "--no-ple", "--ple-io", "--ple-row-cache", "--ple-inflight", "--ple-delay-us",
     "--ple-sync-submit", "--embd-gguf", "--native-dense-gguf", "--native-head-gguf", "--native-flash-attn-short",
@@ -32,7 +34,7 @@ const char* const kQwen38Only[] = {
     "--prefill", "--prefill-until", "--no-prefill-borrow", "--prefill-experts",
     "--expert-cache-per-layer",
     "--expert-cache-cpu-order",
-    "--mtp", "--mtp-max-t", "--mtp-window", "--draft-fallback", "--draft-mtp-spec",
+    "--mtp", "--mtp-max-t", "--mtp-window", "--draft-fallback", "--draft-mtp-spec", "--draft-tap",
     "--stream-token", "--check-logits", "--stats", "--stage-timing",
     "--spec-split", "--no-spec-split", "--spec-oracle", "--spec-corrupt", "--gpu-stages", "--gpu-only-full",
     "--logits-stride", "--graph-only", "--no-capture", "--no-token-graph", "--no-pool",
