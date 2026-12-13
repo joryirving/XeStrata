@@ -14527,7 +14527,15 @@ int main(int argc, char** argv) {
             }
             cur = ids;
             const Clock::time_point r0 = Clock::now();
+            // XESTRATA_SERVE_TIMING: split the r0 -> session_zero region (the resume=0 fixed TTFT cost the
+            // session_zero wipe does NOT explain -- only ~4 ms).  join = waiting on the last turn's async
+            // checkpoint save; lookup = conversation-cache scan + checkpoint pruning/parking.
+            static const bool stj = strata::env_get("SERVE_TIMING") != nullptr;
+            double stj_join = 0.0, stj_park = 0.0;
+            Clock::time_point stj_t;
+            if (stj) stj_t = Clock::now();
             strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC: the last save's copy has landed
+            if (stj) { stj_join = std::chrono::duration<double, std::milli>(Clock::now() - stj_t).count(); stj_t = Clock::now(); }
             auto unusable_checkpoint = [](const auto& self, const ConvCheckpoint& c) -> bool {
                 if (c.frozen && (c.frozen.state() == strata::core::FreezeState::Failed ||
                                  c.frozen.state() == strata::core::FreezeState::Discarded)) return true;
@@ -14989,6 +14997,7 @@ int main(int argc, char** argv) {
             static const bool stw = strata::env_get("SERVE_TIMING") != nullptr;
             double stw_kv = 0.0, stw_pcie = 0.0, stw_vpr = 0.0, stw_zero = 0.0;
             Clock::time_point stw_t;
+            if (stj) { stj_park = std::chrono::duration<double, std::milli>(Clock::now() - stj_t).count(); }
             if (kvg.on) {
                 if (stw) stw_t = Clock::now();
                 kv_quiesce();
@@ -15024,9 +15033,9 @@ int main(int argc, char** argv) {
                 checks.clear();
                 if (stw) {
                     stw_zero = std::chrono::duration<double, std::milli>(Clock::now() - stw_t).count();
-                    std::fprintf(stderr, "xestrata serve: admit timing: kvg %.1f ms, pcie flush %.1f ms, "
-                                         "vpr %.1f ms, session zero+syncs %.1f ms (resume=0)\n",
-                                 stw_kv, stw_pcie, stw_vpr, stw_zero);
+                    std::fprintf(stderr, "xestrata serve: admit timing: join %.1f ms, lookup/park %.1f ms, "
+                                         "kvg %.1f ms, pcie flush %.1f ms, vpr %.1f ms, session zero+syncs %.1f ms (resume=0)\n",
+                                 stj_join, stj_park, stw_kv, stw_pcie, stw_vpr, stw_zero);
                 }
             } else if (!from_live) {
                 ConvCheckpoint* c = nullptr;
