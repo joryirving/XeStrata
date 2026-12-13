@@ -15367,6 +15367,12 @@ int main(int argc, char** argv) {
             std::vector<std::vector<int64_t>> lend_seen(stages.size() + 1);
             auto refill = [&](std::string& e) -> bool {
                 if (lent_now.empty()) return true;
+                // XESTRATA_SERVE_TIMING: how much of the batched read's fixed cost is the slot refill itself
+                // (the deferred-refill design: this runs on the critical path between the last prompt token
+                // and the first window).
+                static const bool stwr = strata::env_get("SERVE_TIMING") != nullptr;
+                const Clock::time_point stwr_t0 = Clock::now();
+                size_t loan_total = 0;
                 tr("refill start", (long long) lent_now.size());
                 // each GPU's slots on its own queue (lent_now runs CUDA0's first, then each stage's), one wait each
                 for (int st = -1; st < (int) stages.size(); ++st) {
@@ -15377,6 +15383,7 @@ int main(int argc, char** argv) {
                     for (const auto& item : lent_now)
                         if (stage_at(item.first) == st) loan.push_back(item);
                     if (loan.empty()) continue;
+                    loan_total += loan.size();
                     if (!pf.finish_loan(e)) return false;
                     strata::core::plan_lend_refill(loan, pf.stats().routed, lend_seen[st < 0 ? 0 : (size_t) st + 1], host_res,
                                                   g.n_expert, c, *srcp);
@@ -15389,6 +15396,9 @@ int main(int argc, char** argv) {
                 res_upload();
                 lent_now.clear();
                 lent_chunk = 0;
+                if (stwr)
+                    std::fprintf(stderr, "xestrata serve: refill timing: %zu slots in %.1f ms\n",
+                                 loan_total, std::chrono::duration<double, std::milli>(Clock::now() - stwr_t0).count());
                 return true;
             };
             // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
@@ -15908,11 +15918,17 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "xestrata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
             }
+            static const bool stw_dbg = strata::env_get("SERVE_TIMING") != nullptr;
             const auto tref = Clock::now();
             if (!refill(err)) {
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
             }
+            if (stw_dbg)
+                std::fprintf(stderr, "xestrata serve: read-body split: forwards %.1f ms, refill %.1f ms "
+                                     "(%lld batched tokens)\n",
+                             bat_ms, std::chrono::duration<double, std::milli>(Clock::now() - tref).count(),
+                             (long long) bat_tokens);
             if (bat_tokens > 0 && !cancelled) {
                 sr_cost.add_batched(bat_tokens,
                                     bat_ms + std::chrono::duration<double, std::milli>(Clock::now() - tref).count(),
