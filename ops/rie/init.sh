@@ -124,10 +124,11 @@ RIE_DRAFT_FALLBACK="${RIE_DRAFT_FALLBACK:-mtp}"
 case "$RIE_DRAFT" in
   off)     DRAFT_LINE="\"--draft\", \"off\"" ;;
   mtp)     DRAFT_LINE="\"--draft\", \"mtp\"" ;;
-  auto)    # both drafters loaded (with XESTRATA_DRAFT_PROBE=0 no arm is
-           # released); per-request "xestrata_draft" key picks -- the cheap
-           # A/B lane, not yet exercised
+  auto)    # both drafters loaded (XESTRATA_DRAFT_PROBE=0: no arm is released
+           # at the start); each request picks via its sampling key
+           # "xestrata_draft": mtp|dflash2 -- the drift-proof A/B lane
     [ -n "$RIE_DFLASH_PACK" ] || { echo "rie: RIE_DRAFT=auto needs RIE_DFLASH_PACK"; exit 1; }
+    export XESTRATA_DRAFT_PROBE="${XESTRATA_DRAFT_PROBE:-0}"
     TAP_ARG=""; [ -n "$RIE_DRAFT_TAP" ] && TAP_ARG=", \"--draft-tap\", \"$RIE_DRAFT_TAP\""
     DRAFT_LINE="\"--draft\", \"auto\", \"--draft-model\", \"$RIE_DFLASH_PACK\", \"--draft-fallback\", \"mtp\"${TAP_ARG}" ;;
   dflash2)
