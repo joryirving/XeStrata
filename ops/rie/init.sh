@@ -84,6 +84,16 @@ fi
 # degrading decode; 6144 slots keeps ~7 GiB free and BEATS the llama.cpp baseline
 # on every arm (prefill 1552/1589, decode ~29, 2-stream 24.3, 0 evictions).
 RIE_EXPERT_CACHE="${RIE_EXPERT_CACHE:-6144}"
+# CPU prefill share (drift saga RESOLVED 2026-12-13 22:0xZ): the engine's
+# default arms the CPU share only if the host has 0.27 GiB + 3 GiB free AFTER
+# the arena maps -- structurally impossible once the expert arena is registered
+# (UMA: the arena IS host RAM; evening boots showed "0.0 GiB free"), so the
+# share silently disarms and prefill drops ~45%. Same-window A/B (cache 4096,
+# salted, reused=0): OFF 706 tok/s vs ON 1164/1289 @11K (+65-83%), decode
+# unaffected (33.3). Forcing via the explicit env (engine warns and keeps).
+# "0" here restores the engine default. See STATE.md H6.
+RIE_PREFILL_CPU_SHARE="${RIE_PREFILL_CPU_SHARE:-auto}"
+export XESTRATA_PREFILL_CPU_SHARE="$RIE_PREFILL_CPU_SHARE"
 RIE_PREFILL="${RIE_PREFILL:-auto}"
 RIE_KV="${RIE_KV:-int8}"
 # Slot count: ONE is the promoted default (operator 2026-12-13: prefer a
