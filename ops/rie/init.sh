@@ -115,14 +115,26 @@ VRAM_ARG=""; [ -n "$RIE_VRAM_RESERVE_MIB" ] && VRAM_ARG=",
 RIE_DRAFT="${RIE_DRAFT:-mtp}"
 RIE_DFLASH_PACK="${RIE_DFLASH_PACK:-}"
 RIE_DRAFT_TAP="${RIE_DRAFT_TAP:-}"  # e.g. block-input; only images carrying the Qwen4 DFlash2 port take it
+# With RIE_DRAFT=dflash2, "none" FORCES the block drafter (the MTP is not
+# loaded, so the start's drafter probe cannot hand the job back to it --
+# measured 2026-12-13: on its synthetic probe text the MTP beat DFlash2
+# 40.9 vs 33.3 t/s and the engine released the pack).  "mtp" is the safe
+# production default: the probe keeps the faster one.
+RIE_DRAFT_FALLBACK="${RIE_DRAFT_FALLBACK:-mtp}"
 case "$RIE_DRAFT" in
   off)     DRAFT_LINE="\"--draft\", \"off\"" ;;
   mtp)     DRAFT_LINE="\"--draft\", \"mtp\"" ;;
+  auto)    # both drafters loaded (with XESTRATA_DRAFT_PROBE=0 no arm is
+           # released); per-request "xestrata_draft" key picks -- the cheap
+           # A/B lane, not yet exercised
+    [ -n "$RIE_DFLASH_PACK" ] || { echo "rie: RIE_DRAFT=auto needs RIE_DFLASH_PACK"; exit 1; }
+    TAP_ARG=""; [ -n "$RIE_DRAFT_TAP" ] && TAP_ARG=", \"--draft-tap\", \"$RIE_DRAFT_TAP\""
+    DRAFT_LINE="\"--draft\", \"auto\", \"--draft-model\", \"$RIE_DFLASH_PACK\", \"--draft-fallback\", \"mtp\"${TAP_ARG}" ;;
   dflash2)
     [ -n "$RIE_DFLASH_PACK" ] || { echo "rie: RIE_DRAFT=dflash2 needs RIE_DFLASH_PACK"; exit 1; }
     TAP_ARG=""; [ -n "$RIE_DRAFT_TAP" ] && TAP_ARG=", \"--draft-tap\", \"$RIE_DRAFT_TAP\""
-    DRAFT_LINE="\"--draft\", \"dflash2\", \"--draft-model\", \"$RIE_DFLASH_PACK\", \"--draft-fallback\", \"mtp\"${TAP_ARG}" ;;
-  *)       echo "rie: RIE_DRAFT must be off|mtp|dflash2"; exit 1 ;;
+    DRAFT_LINE="\"--draft\", \"dflash2\", \"--draft-model\", \"$RIE_DFLASH_PACK\", \"--draft-fallback\", \"$RIE_DRAFT_FALLBACK\"${TAP_ARG}" ;;
+  *)       echo "rie: RIE_DRAFT must be off|mtp|auto|dflash2"; exit 1 ;;
 esac
 cat > "$RIE_CFG" <<EOF
 {
