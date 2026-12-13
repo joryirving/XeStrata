@@ -996,9 +996,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     return c.used;
 }
 
-void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream, size_t* bytes_out) {
     const QsaShapes s = qsa_shapes(g);
     strata::gpu::Stream cs = stream;
+    size_t bytes = 0;   // XESTRATA_SESSION_ZERO_DEBUG accounting: the bytes this state's wipe touches
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
     const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*pools()[(size_t) st.kv_elastic]) : st.n_slots;
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
@@ -1006,21 +1007,27 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
         const size_t i4b = (size_t) strata::kernels::kv_i4r_bytes_per_head((int) s.head_dim, st.kv_i4r);
         strata::gpu::memset_async(st.k_i4r, 0, rows * i4b, cs);
         strata::gpu::memset_async(st.v_i4r, 0, rows * i4b, cs);
+        bytes += 2 * rows * i4b;
     } else if (st.kv_hybrid) {
         strata::gpu::memset_async(st.k_q, 0, rows * s.head_dim, cs);
         strata::gpu::memset_async(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
         strata::gpu::memset_async(st.v_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
+        bytes += rows * (s.head_dim + (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2
+                         + (size_t) strata::kernels::kv_q4_bytes_per_head((int) s.head_dim));
     } else if (st.kv_q4) {
         strata::gpu::memset_async(st.k_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
         strata::gpu::memset_async(st.v_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
+        bytes += 2 * rows * (size_t) strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     } else if (st.kv_int8) {
         strata::gpu::memset_async(st.k_q, 0, rows * s.head_dim, cs);
         strata::gpu::memset_async(st.v_q, 0, rows * s.head_dim, cs);
         strata::gpu::memset_async(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
         strata::gpu::memset_async(st.v_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
+        bytes += rows * (2 * s.head_dim + 4 * (s.head_dim / strata::kernels::KV_Q8_GROUP));
     } else {
         strata::gpu::memset_async(st.k_pool, 0, rows * s.head_dim * 2, cs);
         strata::gpu::memset_async(st.v_pool, 0, rows * s.head_dim * 2, cs);
+        bytes += 2 * rows * s.head_dim * 2;
     }
     // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
@@ -1029,7 +1036,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     strata::gpu::memset_async(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     strata::gpu::memset_async(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     strata::gpu::memset_async(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+    bytes += (size_t) s.idx_block * s.idx_dim * 4 + (size_t) st.idx_pooled_rows * s.idx_dim * 4;
     if (st.twindex != nullptr && st.twindex_layer >= 0) st.twindex->reset_layer(st.twindex_layer, stream);
+    if (bytes_out != nullptr) *bytes_out += bytes;
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {

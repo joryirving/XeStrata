@@ -14984,7 +14984,13 @@ int main(int argc, char** argv) {
             live_ok = false;   // until this request has finished, the session is in between
             // the elastic K/V: the outgoing session is parked and this request rewrites every cell from `resume` on,
             // so cells past this prompt's are no longer anyone's - far more than it needs go back to the cache
+            // XESTRATA_SERVE_TIMING: per-phase costs on the admit path ahead of the first token (the
+            // new-conversation TTFT investigation).  Off = no clocks read, no output, identical behaviour.
+            static const bool stw = strata::env_get("SERVE_TIMING") != nullptr;
+            double stw_kv = 0.0, stw_pcie = 0.0, stw_vpr = 0.0, stw_zero = 0.0;
+            Clock::time_point stw_t;
             if (kvg.on) {
+                if (stw) stw_t = Clock::now();
                 kv_quiesce();
                 // XESTRATA_KV_GROW_HOLD (upstream 56ae98dd, #1128): keep the K/V as long as the longest parked
                 // conversation, where holding pays for itself (kv_grow_hold.hpp)
@@ -14993,15 +14999,21 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     return 1;
                 }
+                if (stw) stw_kv = std::chrono::duration<double, std::milli>(Clock::now() - stw_t).count();
             }
+            if (stw) stw_t = Clock::now();
             pcie_auto.flush();
+            if (stw) stw_pcie = std::chrono::duration<double, std::milli>(Clock::now() - stw_t).count();
+            if (stw) stw_t = Clock::now();
             if (!vpr_tick(true, kv_quiesce)) {
                 std::printf("ERR VRAM pressure recovery failed\n");
                 std::fflush(stdout);
                 return 1;
             }
+            if (stw) stw_vpr = std::chrono::duration<double, std::milli>(Clock::now() - stw_t).count();
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
             if (resume == 0) {
+                if (stw) stw_t = Clock::now();
                 strata::core::session_zero(ss, g, nullptr, main_cs);
                 strata::gpu::stream_sync(main_stream);
                 for (auto& st : stages) {
@@ -15010,6 +15022,12 @@ int main(int argc, char** argv) {
                     strata::gpu::stream_sync(st->stream);
                 }
                 checks.clear();
+                if (stw) {
+                    stw_zero = std::chrono::duration<double, std::milli>(Clock::now() - stw_t).count();
+                    std::fprintf(stderr, "xestrata serve: admit timing: kvg %.1f ms, pcie flush %.1f ms, "
+                                         "vpr %.1f ms, session zero+syncs %.1f ms (resume=0)\n",
+                                 stw_kv, stw_pcie, stw_vpr, stw_zero);
+                }
             } else if (!from_live) {
                 ConvCheckpoint* c = nullptr;
                 for (ConvCheckpoint& k : checks) if ((int64_t) k.ids.size() == resume) c = &k;

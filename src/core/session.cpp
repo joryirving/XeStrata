@@ -236,27 +236,55 @@ void session_release(SessionState& s) {
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
     strata::gpu::Stream cs = stream;
+    // XESTRATA_SESSION_ZERO_DEBUG: time and size each region this wipe touches (the new-conversation TTFT
+    // investigation).  Off = the memsets enqueue exactly as before; on = one device sync per component so the
+    // per-component GPU times are real.  Nothing else in behaviour changes.
+    const bool zdbg = strata::env_get("SESSION_ZERO_DEBUG") != nullptr;
+    using ZClock = std::chrono::steady_clock;
+    const auto zt0 = ZClock::now();
+    size_t hc_b = 0, gdn_b = 0, qsa_b = 0, ple_b = 0;
+    double t_hc = 0.0, t_gdn = 0.0, t_qsa = 0.0, t_ple = 0.0;
+    auto zlap = [&](ZClock::time_point& t) {
+        const auto n = ZClock::now();
+        const double ms = std::chrono::duration<double, std::milli>(n - t).count();
+        t = n;
+        return ms;
+    };
+    const auto zsync = [&]() { if (zdbg) strata::gpu::device_sync(); };
     // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the
     // embedding broadcast to every stream, which is the reference's own initial condition.
+    auto th = ZClock::now();
     if (R_init != nullptr) {
         for (int64_t c = 0; c < g.hc; ++c)
             strata::gpu::copy_async(s.block.R + (size_t) c * g.n_embd, R_init, (size_t) g.n_embd * 4, cs);
     } else {
         strata::gpu::memset_async(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
     }
+    hc_b = (size_t) g.hc * g.n_embd * 4;
+    zsync(); t_hc = zlap(th);
     // every owned GDN layer's recurrence and conv history
-    strata::gpu::memset_async(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    gdn_b = (size_t) s.gdn_alloc * gdn_state_floats(g) * 4;
+    strata::gpu::memset_async(s.gdn_state, 0, gdn_b, cs);
+    zsync(); t_gdn = zlap(th);
     // and every owned QSA layer's cache and indexer
-    for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream, &qsa_b);
+    zsync(); t_qsa = zlap(th);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
     // convolve over rows belonging to a different sequence - the conv reads NG_HIST previous NORMALIZED rows,
     // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls
     // for the same reason: `ngram_rows` treats a missing predecessor as the EOS cut, which is what a sequence
     // boundary IS.
     strata::gpu::memset_async(s.ple_hist, 0, (size_t) ple_hist_bytes(g), cs);
+    ple_b = (size_t) ple_hist_bytes(g);
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
+    zsync(); t_ple = zlap(th);
+    if (zdbg)
+        std::fprintf(stderr, "xestrata: session zero debug: hc %zu B / %.2f ms, gdn %zu B / %.2f ms, "
+                             "qsa %zu B over %lld states / %.2f ms, ple %zu B / %.2f ms (total %.2f ms)\n",
+                     hc_b, t_hc, gdn_b, t_gdn, qsa_b, (long long) s.qsa_alloc, t_qsa, ple_b, t_ple,
+                     std::chrono::duration<double, std::milli>(ZClock::now() - zt0).count());
 }
 
 /// Sets `s.gdn.state`/`conv_state` for `layer`, which is what makes one layer's GDN state its own.  Shared by
