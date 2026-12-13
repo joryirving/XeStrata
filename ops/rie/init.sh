@@ -86,12 +86,20 @@ fi
 RIE_EXPERT_CACHE="${RIE_EXPERT_CACHE:-6144}"
 RIE_PREFILL="${RIE_PREFILL:-auto}"
 RIE_KV="${RIE_KV:-int8}"
-# slot count: operator 2026-12-13 prefers 1 unless concurrency proves its keep
-RIE_SLOTS="${RIE_SLOTS:-2}"
-# Per-slot context window. 256K arm (262144): int8 KV ~4.8 GiB/slot at full
-# depth (docs: ~0.6 GiB/32K), allocated lazily; pair with kv-resident streaming
-# if VRAM pressure returns (engine streams overflow KV to pinned host RAM).
-RIE_MAXCTX="${RIE_MAXCTX:-102400}"
+# Slot count: ONE is the promoted default (operator 2026-12-13: prefer a
+# single slot unless concurrency proves its keep).  Measured 04:20Z under
+# governor/EPP=performance: 1 slot x 262144 keeps the FULL 6144-slot expert
+# cache, leaves 14518 MiB VRAM free, prefill 1510/1744 @11K/40K, decode
+# 38.9/39.1, 2-stream delivered 32.0 -- matching the 2-slot x 102400
+# canonical on prefill/decode at 2.5x the per-slot context and +2 GiB free
+# VRAM.  The 2-slot win is only ~15% on true 2-stream aggregate, which the
+# batch-MTP + path-(b) work targets on a single slot instead.
+RIE_SLOTS="${RIE_SLOTS:-1}"
+# Per-slot context window: 262144 is the promoted single-slot default.  int8
+# KV ~2.84 GiB resident host copy at full depth (kv-resident auto, 32768
+# cells/layer); a single slot leaves ample VRAM, so the expert cache no
+# longer auto-shrinks (the 6144->5269 shrink was a two-slot pressure effect).
+RIE_MAXCTX="${RIE_MAXCTX:-262144}"
 RIE_KV_RESIDENT="${RIE_KV_RESIDENT:-}"  # empty: engine default; "auto" = host-RAM KV streaming
 RES_ARG=""; [ -n "$RIE_KV_RESIDENT" ] && RES_ARG=",
     \"--kv-resident\", \"$RIE_KV_RESIDENT\""
