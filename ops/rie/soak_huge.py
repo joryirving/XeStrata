@@ -148,7 +148,7 @@ def main():
             aborted = f"prompt {pt} eats the headroom"
         if err:
             try:
-                wall, pt, cached, _ = chat(a.url, a.model, msgs)
+                wall, pt, cached, content = chat(a.url, a.model, msgs)
                 rec["retry_ok"] = True
                 rec["wall_s"], rec["pt"], rec["cached"] = round(wall, 1), pt, cached
                 err = None
