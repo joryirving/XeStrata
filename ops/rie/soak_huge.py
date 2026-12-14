@@ -117,6 +117,8 @@ def main():
     words = int(WHALE_TARGET / TOKENS_PER_WORD)
     filler = " ".join(rng.choice(FILLER_WORDS) for _ in range(words))
     msgs = [{"role": "user", "content": filler + "\n\nAcknowledge this context in one word."}]
+    last_text = ""     # the engine's own last reply, carried verbatim into the next request: closer to
+    # real serving semantics than a fabricated assistant line (the design's park/resume fidelity)
     first_med = []
     last_telemetry = 0.0
     turn = 0
@@ -125,9 +127,10 @@ def main():
     while time.time() - start < a.hours * 3600 and aborted is None:
         cycle_t0 = time.time()
         turn += 1
+        content = ""
         try:
             ensure_pf(a.url)
-            wall, pt, cached, _ = chat(a.url, a.model, msgs)
+            wall, pt, cached, content = chat(a.url, a.model, msgs)
             err = None
         except Exception as e:
             err = str(e)[:120]
@@ -158,7 +161,7 @@ def main():
         # commit the real conversation only after the answer is banked
         if not aborted:
             msgs.append({"role": "user", "content": "Summarise your last answer in one line."})
-            msgs.append({"role": "assistant", "content": "Noted."})
+            msgs.append({"role": "assistant", "content": content or "Noted."})
             if len(msgs) > 40:      # the whale prefix dominates; trimming tails keeps prompts ~220K
                 msgs = [msgs[0]] + msgs[-8:]
         out.write(json.dumps(rec) + "\n")
