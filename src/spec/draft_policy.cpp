@@ -842,6 +842,20 @@ bool DraftPolicy::mtp_extend(const float* probs, int n, int max_t) const {
     return explore_probe() && next_q > 0.0;
 }
 
+int DraftPolicy::mtp_chain_depth() const {
+    if (solo_guarded()) return explore_probe() ? 2 : 1;   // mtp_extend's guard, with no drafts made to probe on
+    double held = 1.0, expected = 1.0;
+    int t = 0;
+    while (t + 1 < max_t_) {
+        const double q = draft_q_mean_at(t);   // draft t's learned mean acceptance (draft_q_at's stand-in)
+        if (q <= 0.0 || !mtp_step_pays(t + 1, held, q, expected)) break;
+        expected += held * q;
+        held *= q;
+        ++t;
+    }
+    return std::max(1, std::min(t + 1, max_t_));
+}
+
 void DraftPolicy::observe_mtp_drafts(const float* probs, int t, int accepted) {
     dq_ok_ *= kDecay;
     dq_p_ *= kDecay;

@@ -17682,10 +17682,27 @@ int main(int argc, char** argv) {
                         df2.note_rows(window.data(), a + 1, p);
                     }
                 } else if (!drafted && cur_mtp) {
-                    const bool use_dev_chain = req_minp_rule && req_spec_min_p <= 0.0 && S_mtp_r >= 2 &&
-                                               !strata::core::MtpDrafter::top2_env();
+                    // XESTRATA_MTP_CHAIN_POLICY=1: draft on the device chain under the measured-cost (auto/policy)
+                    // rule too, not only min-p.  The chain launches every draft step's graph back-to-back and syncs
+                    // once at collect, so the per-step host round-trips the serial mtp.draft()'s More callback pays
+                    // (measured draft ~4.5 ms/window at T~2.7 on the B390) go away.  The chain drafts the cap and the
+                    // existing `policy.mtp_window(dprob, S_mtp_r)` trims the window from the returned probabilities,
+                    // so the chosen window - and the accepted output - are unchanged; only the drafting cost moves.
+                    static const bool chain_policy = [] {
+                        const char* v = strata::env_get("MTP_CHAIN_POLICY");
+                        return v != nullptr && v[0] == '1';
+                    }();
+                    const bool use_dev_chain = S_mtp_r >= 2 && !strata::core::MtpDrafter::top2_env() &&
+                                               (chain_policy || (req_minp_rule && req_spec_min_p <= 0.0));
                     if (use_dev_chain) {
-                        drafted = mtp.draft_chain_submit(ran_tree ? (a + 1) : T, outv.data(), p, a, S_mtp_r - 1, err);
+                        // The chain cannot stop on live probabilities (the serial path's More callback does); under
+                        // the policy rule size it by prediction so over-deep drafts are not paid for.  min-p keeps
+                        // the full-depth submit - its downstream window cut is the probability floor itself.
+                        const int chain_depth = chain_policy && !(req_minp_rule && req_spec_min_p <= 0.0)
+                                                    ? std::min(policy.mtp_chain_depth(), S_mtp_r)
+                                                    : S_mtp_r;
+                        drafted = mtp.draft_chain_submit(ran_tree ? (a + 1) : T, outv.data(), p, a,
+                                                         std::max(1, chain_depth - 1), err);
                         mtp_chain_pending = drafted;
                     } else {
                         drafted = mtp.draft(ran_tree ? (a + 1) : T, outv.data(), p, a, drafts.data(), err, dprob.data(), draft_more);
@@ -20179,10 +20196,21 @@ int main(int argc, char** argv) {
                     df2.note_rows(window.data(), a + 1, p);
                 }
             } else if (!drafted && cur_mtp) {
-                const bool use_dev_chain = minp_rule && o.spec_min_p <= 0.0 && S_mtp >= 2 &&
-                                           !strata::core::MtpDrafter::top2_env();
+                // XESTRATA_MTP_CHAIN_POLICY=1: as in the session loop above - the device chain (one sync per
+                // window, not one per draft step) under the measured-cost (auto/policy) rule as well as min-p.
+                static const bool chain_policy = [] {
+                    const char* v = strata::env_get("MTP_CHAIN_POLICY");
+                    return v != nullptr && v[0] == '1';
+                }();
+                const bool use_dev_chain = S_mtp >= 2 && !strata::core::MtpDrafter::top2_env() &&
+                                           (chain_policy || (minp_rule && o.spec_min_p <= 0.0));
                 if (use_dev_chain) {
-                    drafted = mtp.draft_chain_submit(ran_tree ? (a + 1) : T, outv.data(), p, a, S_mtp - 1, err);
+                    // as above: predict the chain's depth under the policy rule (see the session loop's note)
+                    const int chain_depth = chain_policy && !(minp_rule && o.spec_min_p <= 0.0)
+                                                ? std::min(policy.mtp_chain_depth(), S_mtp)
+                                                : S_mtp;
+                    drafted = mtp.draft_chain_submit(ran_tree ? (a + 1) : T, outv.data(), p, a,
+                                                     std::max(1, chain_depth - 1), err);
                     mtp_chain_pending = drafted;
                 } else {
                     drafted = mtp.draft(ran_tree ? (a + 1) : T, outv.data(), p, a, drafts.data(), err, dprob.data(), draft_more);

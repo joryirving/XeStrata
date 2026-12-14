@@ -200,6 +200,12 @@ public:
     /// While drafting: with `n` drafts made (probs[0..n-1]), whether one more could still pay, at the mean
     /// acceptance of a draft; false as well when the drafts made already stop paying.
     bool mtp_extend(const float* probs, int n, int max_t) const;
+    /// XESTRATA_MTP_CHAIN_POLICY: the depth to submit a device draft chain at BEFORE drafting - the same walk as
+    /// mtp_extend makes with a live draft's real probabilities, with this policy's learned per-depth means in place
+    /// of them (the device chain launches every step at submit, so it cannot see probabilities yet).  Returns
+    /// 1..max_t: the window the serial, host-synced drafting would on average size to; the verify window's own
+    /// `mtp_window` then trims it per round from the probabilities the chain returns, as ever.
+    int mtp_chain_depth() const;
     /// After an MTP window of `t` tokens: its drafts' probabilities and the accepted count, which calibrate the
     /// drafts' probabilities against what the model accepts (decayed, as the lookup counts).
     void observe_mtp_drafts(const float* probs, int t, int accepted);
