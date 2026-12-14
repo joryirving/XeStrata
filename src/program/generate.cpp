@@ -17694,6 +17694,14 @@ int main(int argc, char** argv) {
                     }();
                     const bool use_dev_chain = S_mtp_r >= 2 && !strata::core::MtpDrafter::top2_env() &&
                                                (chain_policy || (req_minp_rule && req_spec_min_p <= 0.0));
+                    if (chain_policy && !req_minp_rule) {   // say once per process that the arm is live
+                        static bool said = [] {
+                            std::fprintf(stderr, "xestrata serve: MTP device chain under the policy rule "
+                                                 "(XESTRATA_MTP_CHAIN_POLICY)\n");
+                            return true;
+                        }();
+                        (void) said;
+                    }
                     if (use_dev_chain) {
                         // The chain cannot stop on live probabilities (the serial path's More callback does); under
                         // the policy rule size it by prediction so over-deep drafts are not paid for.  min-p keeps
