@@ -1294,6 +1294,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             }
         };
         gr_read_group(0, pending, inj2_, inj_);
+        if (ContribTrace::instance().device_ok())   // XESTRATA_CONTRIB_DUMP: the layer's input rows
+            ContribTrace::instance().launch(5, l, tb, n, mixed_ + (size_t) tb * N, N, cs);
         // the DFlash2 block-input tap: this block's input (the hyper-connection read's mixed rows), taken before
         // the attention half consumes it; a looped core taps only its final pass (upstream 61c21fece)
         if (tap_block_ && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
@@ -1889,7 +1891,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                           (int) NH, (int) HD, cs);
                 stamp(l, 14, grp);
                 if (ContribTrace::instance().device_ok())   // XESTRATA_CONTRIB_DUMP: the attention output row
-                    ContribTrace::instance().launch_attn(l, tb, n, attn32_ + tb * NH * HD, NH * HD, cs);
+                    ContribTrace::instance().launch(4, l, tb, n, attn32_ + tb * NH * HD, NH * HD, cs);
                 if (wo->iq) {
                     verify_iqr_proj(wo, attn32_ + tb * NH * HD, bo_ + tb * N, NH * HD, N, n, cs, false);
                 } else {
@@ -1912,6 +1914,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         }
         stamp(l, 16, grp);
         gr_read_group(1, true, inj_, inj2_);
+        if (ContribTrace::instance().device_ok())   // XESTRATA_CONTRIB_DUMP: attention folded into the stream
+            ContribTrace::instance().launch(6, l, tb, n, mixed_ + (size_t) tb * N, N, cs);
         // the latent MoE's D stage (Edge0): the whole window's rows through D before the router, so the pool's
         // expert work has the router + plan + doorbell stretch of head start (the pool waits on the D doorbell)
         if (win_.latent() && grp == 0) {
@@ -1950,6 +1954,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (loop_on && la.has_lora(pass, l, strata::kernels::flash_loop::Target::MoeGate))
                     strata::kernels::flash_loop::lora_add(mixed_ + tb * N, (int) N, logits_ + tb * NE, (int) NE, pass, l,
                                                           strata::kernels::flash_loop::Target::MoeGate, n, cs);
+                if (ContribTrace::instance().device_ok())   // XESTRATA_CONTRIB_DUMP: the router's logits
+                    ContribTrace::instance().launch(7, l, tb, n, logits_ + tb * NE, NE, cs);
                 if (mix_loader_ == nullptr && !recording_res_ && route_prior <= 0.0f &&
                     route_resident_cfg().margin <= 0.0f && !rt_replay_)
                     published = win_.route_publish(tb, n, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, xm, cs);
@@ -2141,7 +2147,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             }
         }
         if (ContribTrace::instance().device_ok()) {   // XESTRATA_CONTRIB_DUMP: the combined row, then this layer's sync
-            ContribTrace::instance().launch_bo(l, tb, n, bo_ + tb * N, N, cs);
+            ContribTrace::instance().launch(3, l, tb, n, bo_ + tb * N, N, cs);
             ContribTrace::instance().flush(cs);
         }
         if (loop_on && la.dual_coda) {
