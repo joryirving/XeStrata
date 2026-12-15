@@ -152,6 +152,7 @@ struct SharedOptionFields {
     std::string* llkv_path = nullptr;
     int* llkv_min_tokens = nullptr;
     int* prompt_cache = nullptr;         ///< max 0
+    bool* deterministic = nullptr;       ///< --deterministic: no drafter of ANY kind runs (see generate.cpp)
     int* suffix_draft = nullptr;         ///< max 0
     int* lookup_chain = nullptr;
     int lookup_chain_lo = 0, lookup_chain_hi = -1;   ///< generate 0..7; plain 0.. (hi < lo: no upper bound)
@@ -606,6 +607,7 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
         return 1;
     }
     if (a == "--prompt-cache" && f.prompt_cache) { *f.prompt_cache = std::max(0, (int) std::strtol(next(a.c_str()), nullptr, 10)); return 1; }
+    if (a == "--deterministic" && f.deterministic) { *f.deterministic = true; return 1; }
     if (a == "--suffix-draft" && f.suffix_draft) { *f.suffix_draft = std::max(0, (int) std::strtol(next(a.c_str()), nullptr, 10)); return 1; }
     if (a == "--lookup-chain" && f.lookup_chain) {
         const int v = (int) std::strtol(next(a.c_str()), nullptr, 10);

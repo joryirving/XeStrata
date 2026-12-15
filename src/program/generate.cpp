@@ -602,6 +602,16 @@ struct Options {
     /// it there instead of the MTP's drafts, where the MTP's own first guess agrees and the draft policy expects it to
     /// pay (strata/spec/draft_policy.hpp).  On by default; 0 = MTP only.
     int suffix_draft = 3;
+    /// --deterministic: no drafter runs at all -- not MTP/DFlash2 (--draft off), not the suffix / prompt-lookup
+    /// drafter, not the lookup- or n-gram chains, and not the copy-edit drafter behind XESTRATA_COPY_INDEX /
+    /// EDIT_COPY / WIDE_COPY (those default auto-ON, and the copy path is what kept drafting even with
+    /// `--draft off --suffix-draft 0`).  Every request then decodes through identical T=1 verify windows, so
+    /// repeated identical requests are BIT-identical (measured 6/6 on the B390, 2026-12-15: the last seed of
+    /// the temp-0 non-determinism was window SHAPE -- DraftPolicy sizes windows from online-measured costs and
+    /// acceptance, and rounding depends on the window shape, which flips near-tie argmaxes).  The cost is all
+    /// sampling greedy.  The cost is all speculative throughput plus a frozen (late-heat-blind) expert tier;
+    /// this is a reproducibility mode, not a performance mode.
+    bool deterministic = false;
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     int mtp_max_t = 0;
     /// --lookup-chain K (opt-in, 0 = off): prompt lookup CHAINED after the MTP's proposal.  The suffix drafter matches
@@ -809,6 +819,9 @@ void usage() {
                  "                       of the batched prompt path (0 = off; default: by what the two cost here)\n"
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
                  "                       when it pays (default 3; 0 = MTP only)\n"
+                 "  --deterministic      no drafter of ANY kind runs (neural, suffix, chains, and the copy-edit\n"
+                 "                       paths behind XESTRATA_COPY_INDEX / EDIT_COPY / WIDE_COPY): repeated\n"
+                 "                       identical requests replay BIT-for-BIT, at the cost of all speculation\n"
                  "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
                  "  --spec N|auto        the MTP drafter's verify window: how many tokens it proposes per check (--suffix-\n"
                  "                       draft lets it grow by 2, up to 8, where a repeat is likely); auto (setup's): 4 or\n"
@@ -3112,6 +3125,7 @@ int main(int argc, char** argv) {
     shared.llkv_min_tokens = &o.llkv_min_tokens;
     shared.prompt_cache = &o.prompt_cache;
     shared.suffix_draft = &o.suffix_draft;
+    shared.deterministic = &o.deterministic;
     shared.lookup_chain = &o.lookup_chain;
     shared.lookup_chain_lo = 0; shared.lookup_chain_hi = 7;
     shared.lookup_chain_min = &o.lookup_chain_min;
@@ -3343,6 +3357,27 @@ int main(int argc, char** argv) {
             usage();
             return 2;
         }
+    }
+    if (o.deterministic) {
+        // --deterministic: the ONE switch for bit-reproducible greedy serving.  Everything this turns off is a
+        // drafter, and every drafter leaves window-shape-dependent verify rounding behind: the neural drafters,
+        // the suffix / prompt-lookup drafter, the lookup- and n-gram chains, and the copy-edit paths that read
+        // XESTRATA_COPY_INDEX / XESTRATA_EDIT_COPY / XESTRATA_WIDE_COPY directly and default auto-ON (measured
+        // 2026-12-15: the copy path kept drafting with `--draft off --suffix-draft 0`).
+        o.draft = "off";
+        o.draft_rule.clear();
+        o.suffix_draft = 0;
+        o.lookup_chain = 0;
+        o.ngram_chain = 0;
+        o.adapt_swaps = 0;   // and freeze the VRAM expert tier: WHICH experts the adaptive admission has moved in
+        // at the moment a request runs decides which lane computes each miss, and the CPU pool / PCIe-streamed /
+        // resident lanes round differently (measured: the same expert's down output 0.2134 CPU vs 0.2510 GPU at
+        // tok 77, layer 0, E1'-#7).  The residency a request sees then becomes part of its numerics, and the
+        // rounds move experts between requests (E1'-#14: zero-spec + adaptive ON = 6/6 distinct; OFF = 6/6 equal).
+        std::fprintf(stderr, "xestrata generate: --deterministic: all drafters OFF (neural, suffix, chains, "
+                             "copy-edit) and the adaptive expert tier frozen at its start placement: repeated "
+                             "identical requests replay bit-for-bit, at the cost of speculation and late-arriving "
+                             "expert heat\n");
     }
     // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default
     // the next discrete ones); "auto" chooses the K before anything is loaded (below).
@@ -6335,6 +6370,7 @@ int main(int argc, char** argv) {
     const int static_mode = static_drafter.configure((int32_t) n_vocab);
     bool static_selected = static_mode == 1;
     int block_selected = strata::core::wide_window() == strata::core::WideWindow::On ? 1 : 0;
+    if (o.deterministic) { static_selected = false; block_selected = 0; }   // --deterministic: no drafter, no wide blocks
     strata::core::NativeHead native_head;
     if (is_mix) {
         if (!wo->iq || !native_head.load_iqr(*wo->iq, wo->bytes, err)) {
@@ -12086,7 +12122,7 @@ int main(int argc, char** argv) {
         strata::spec::CopyEditDrafter copy_edit;
         strata::spec::OmegaTreeBuilder omega;
         strata::spec::WideCalibResult wide_calib;
-        if (strata::spec::wide_copy_enabled() && S >= 4 && !multi_gpu && stages.empty() && o.batch <= 0 &&
+        if (strata::spec::wide_copy_enabled() && !o.deterministic && S >= 4 && !multi_gpu && stages.empty() && o.batch <= 0 &&
             o.max_context >= strata::spec::kWideCopyMaxTokens + 8) {
             std::string wc_err;
             auto run_chunk = [&](const int32_t* toks, int n_tok, int64_t pos0, int32_t* out_c, std::string& e) -> bool {
@@ -15968,8 +16004,8 @@ int main(int argc, char** argv) {
             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
             const bool ngram_on = o.ngram_chain > 0;
             strata::spec::NgramChain ngram_chain;
-            const bool copy_edit_on = strata::spec::CopyEditDrafter::copy_index_enabled() ||
-                                      strata::spec::CopyEditDrafter::edit_copy_enabled();
+            const bool copy_edit_on = !o.deterministic && (strata::spec::CopyEditDrafter::copy_index_enabled() ||
+                                                           strata::spec::CopyEditDrafter::edit_copy_enabled());
             strata::spec::WideCopyController wide_ctrl(wide_calib, S);
             if (sfx_on) {
                 sfx.reset();
@@ -19430,10 +19466,10 @@ int main(int argc, char** argv) {
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::CopyEditDrafter copy_edit;
         strata::spec::OmegaTreeBuilder omega;
-        const bool copy_edit_on = !mix_graph_t1 && (strata::spec::CopyEditDrafter::copy_index_enabled() ||
+        const bool copy_edit_on = !o.deterministic && !mix_graph_t1 && (strata::spec::CopyEditDrafter::copy_index_enabled() ||
                                                     strata::spec::CopyEditDrafter::edit_copy_enabled());
         strata::spec::WideCalibResult wide_calib;
-        if (strata::spec::wide_copy_enabled() && o.spec >= 4 && !multi_gpu &&
+        if (strata::spec::wide_copy_enabled() && !o.deterministic && o.spec >= 4 && !multi_gpu &&
             o.max_context >= strata::spec::kWideCopyMaxTokens + 8) {
             // Standalone CLI already prefilled the prompt into `ss`, so enable exact-verified wide chunks at `o.spec`.
             wide_calib.calibrated = true;

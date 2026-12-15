@@ -3392,8 +3392,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         const bool lookup = opt.suffix_draft > 0 || opt.lookup_chain > 0;
         const bool sfx_active = lookup || req_copy_hybrid;
         const bool ngram_on = opt.ngram_chain > 0;
-        const bool copy_edit_on = strata::spec::CopyEditDrafter::copy_index_enabled() ||
-                                  strata::spec::CopyEditDrafter::edit_copy_enabled();
+        const bool copy_edit_on = !opt.deterministic && (strata::spec::CopyEditDrafter::copy_index_enabled() ||
+                                                         strata::spec::CopyEditDrafter::edit_copy_enabled());
         static strata::spec::SuffixDrafter sfx(opt.suffix_draft > 0 ? opt.suffix_draft : opt.lookup_chain_min, 64,
                                                (size_t) ctx + 4096);
         static strata::spec::NgramChain ngram_chain;
@@ -4255,6 +4255,9 @@ static void plain_usage(const std::string& arch) {
                  "  --lookup-chain K     --serve: after the MTP's drafts, up to K lookup drafts that continue them\n"
                  "  --lookup-chain-min M  the shortest match --lookup-chain extends on (default 3)\n"
                  "  --ngram-chain N      after MTP/drafter proposals, chain up to N prompt/output n-gram tokens (0 = off)\n"
+                 "  --deterministic      no drafter of ANY kind runs (neural, suffix, chains, and the copy-edit\n"
+                 "                       paths behind XESTRATA_COPY_INDEX / EDIT_COPY / WIDE_COPY): repeated\n"
+                 "                       identical requests replay BIT-for-BIT, at the cost of all speculation\n"
                  "  --window-hashes PATH per verify window, a line with its index, position, size, a 64-bit hash of\n"
                  "                       its final normed rows and its argmaxes: two builds that do the same\n"
                  "                       arithmetic write the same file (use with --spec-follow, --adapt-every 0)\n"
@@ -4511,6 +4514,7 @@ int plain_main(int argc, char** argv) {
     shared.llkv_min_tokens = &opt.llkv_min_tokens;
     shared.prompt_cache = &cache.checkpoints;
     shared.suffix_draft = &opt.suffix_draft;
+    shared.deterministic = &opt.deterministic;
     shared.lookup_chain = &opt.lookup_chain;
     shared.lookup_chain_lo = 0; shared.lookup_chain_hi = -1;
     shared.lookup_chain_min = &opt.lookup_chain_min;
@@ -5213,8 +5217,20 @@ int plain_main(int argc, char** argv) {
                                  "cache is off (--conversation-cache-mib); not saving conversations\n", arch.c_str());
         folder.dir.clear();
     }
+    // --deterministic (parity with generate.cpp): no drafter runs -- not the neural one, not the suffix /
+    // prompt-lookup drafter, not the chains, and not the copy-edit paths gated at their uses below.
+    if (opt.deterministic) {
+        opt.draft = "off";
+        opt.spec = 0;
+        opt.suffix_draft = 0;
+        opt.lookup_chain = 0;
+        opt.ngram_chain = 0;
+        opt.adapt_swaps = 0;   // and the VRAM expert tier stays where its profile put it (lane membership is numerics)
+        std::fprintf(stderr, "xestrata (%s): --deterministic: all drafters OFF and the adaptive tier frozen; "
+                             "identical requests replay bit-for-bit\n", arch.c_str());
+    }
     // --draft dflash2: the pack beside the loaded model, its windows' recurrent copies, its head and embedding
-    if (!dr.pack.empty() && !dr.deferred) {   // the reserve stays free beside the 16-row windows' copies
+    if (!dr.pack.empty() && !dr.deferred && !opt.deterministic) {   // the reserve stays free beside the 16-row windows' copies
         size_t fb = 0, tb = 0;
         strata::gpu::mem_info(&fb, &tb);
         const uint64_t reserve = opt.reserve_mib >= 0 ? (uint64_t) opt.reserve_mib << 20 : (uint64_t) tb / 32;
@@ -5223,7 +5239,7 @@ int plain_main(int argc, char** argv) {
     if (serve && !opt.draft_costs.empty())
         opt.draft_costs_key = strata::spec::draft_costs_key(argc, argv, strata::core::devices_key_text(), opt.draft_costs_key);
     strata::spec::WideCalibResult wide_calib;
-    if (strata::spec::wide_copy_enabled() && opt.max_t >= 4 && !selfcheck &&
+    if (strata::spec::wide_copy_enabled() && !opt.deterministic && opt.max_t >= 4 && !selfcheck &&
         (serve || opt.suffix_draft > 0 || opt.lookup_chain > 0 || model.drafts() > 0 || dr.loaded ||
          strata::spec::CopyEditDrafter::copy_index_enabled())) {
         std::string cerr;

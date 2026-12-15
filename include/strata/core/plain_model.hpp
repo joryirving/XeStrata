@@ -285,6 +285,10 @@ struct PlainOptions {
     /// window of them where they go past the MTP layer's (models without that layer too); --lookup-chain K: up to K
     /// such tokens after the MTP's drafts.  0: off.  The recurrent states' copies for the longer windows are taken then.
     int suffix_draft = 0, lookup_chain = 0;
+    /// --deterministic: no drafter of any kind runs (parity with generate.cpp: the neural drafter, the suffix /
+    /// prompt-lookup drafter, the chains, and the copy-edit paths behind XESTRATA_COPY_INDEX / EDIT_COPY /
+    /// WIDE_COPY).  Repeated identical requests replay bit-for-bit; all speculative throughput is given up.
+    bool deterministic = false;
     int lookup_chain_min = 3;   ///< --lookup-chain-min: the shortest match --lookup-chain extends on
     /// --ngram-chain N: append up to N prompt/output n-gram continuation tokens onto MTP/drafter proposals (0: off)
     int ngram_chain = 0;
