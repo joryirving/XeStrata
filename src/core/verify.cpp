@@ -6,6 +6,7 @@
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/auto_pick.hpp"
+#include "strata/core/contrib_trace.hpp"
 #include "strata/core/constraint_upload.hpp"
 #include "strata/core/window_evict.hpp"
 
@@ -868,6 +869,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         win_.set_layer_range(lb_, le_);
         if (!win_.init(ws, tier, err)) return false;
     }
+    ContribTrace::instance().init();   // XESTRATA_CONTRIB_DUMP: a diagnostic, off unless the variable names a file
+    if (ContribTrace::instance().enabled() && !ContribTrace::instance().ensure(max_t, ss.k))
+        std::fprintf(stderr, "xestrata contrib dump: the staging allocation failed, continuing without it\n");
     {
         RouteTrace& rt = route_trace();
         if (!rt.error.empty()) { err = rt.error; return false; }
@@ -1884,6 +1888,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
                                           (int) NH, (int) HD, cs);
                 stamp(l, 14, grp);
+                if (ContribTrace::instance().device_ok())   // XESTRATA_CONTRIB_DUMP: the attention output row
+                    ContribTrace::instance().launch_attn(l, tb, n, attn32_ + tb * NH * HD, NH * HD, cs);
                 if (wo->iq) {
                     verify_iqr_proj(wo, attn32_ + tb * NH * HD, bo_ + tb * N, NH * HD, N, n, cs, false);
                 } else {
@@ -2133,6 +2139,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     if (!moe_combine_parts(g, l, K, mb, win_.parts(t), bo_ + t * N, cs, err)) return false;
                 }
             }
+        }
+        if (ContribTrace::instance().device_ok()) {   // XESTRATA_CONTRIB_DUMP: the combined row, then this layer's sync
+            ContribTrace::instance().launch_bo(l, tb, n, bo_ + tb * N, N, cs);
+            ContribTrace::instance().flush(cs);
         }
         if (loop_on && la.dual_coda) {
             try {
@@ -2984,6 +2994,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     last_t_ = T;
     last_pos0_ = pos0;
+    ContribTrace::instance().note_window((std::uint32_t) pos0);   // XESTRATA_CONTRIB_DUMP: window ordinal
     for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
     ms_host += ms_since(t0);
     last_win_wait_ms_ = 0.0;
@@ -4585,6 +4596,7 @@ bool Verifier::pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_
     }
     last_t_ = T;
     last_pos0_ = pos0;
+    ContribTrace::instance().note_window((std::uint32_t) pos0);   // XESTRATA_CONTRIB_DUMP: window ordinal
     for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
     pl_prev_[0] = ple_prev[0];
     pl_prev_[1] = ple_prev[1];

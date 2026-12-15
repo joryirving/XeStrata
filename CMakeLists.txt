@@ -562,7 +562,7 @@ if(STRATA_ENABLE_XE)
   endif()
 
   add_library(strata_core STATIC src/core/device.cpp src/core/pinned.cpp src/core/gpu.cpp src/core/graph.cpp
-                                 src/core/prefix_cache.cpp
+                                 src/core/contrib_trace.cpp src/core/prefix_cache.cpp
                                  src/core/hip_arena.cpp src/core/stream_memop.cpp src/core/batch_copy.cpp
                                  src/core/weights.cpp src/core/layout.cpp src/core/link_probe.cpp
                                  src/core/peer_link.cpp src/core/split_predict.cpp src/core/split_role.cpp
@@ -587,7 +587,8 @@ if(STRATA_ENABLE_XE)
   add_executable(strata-load src/core/load_main.cpp)
   target_link_libraries(strata-load PRIVATE strata_core)
 
-  add_library(strata_kernels STATIC src/kernels/xe/elementwise.cpp src/kernels/xe/iq_kernels.cpp
+  add_library(strata_kernels STATIC src/kernels/xe/elementwise.cpp src/kernels/xe/contrib_sums.cpp
+                                    src/kernels/xe/iq_kernels.cpp
                                     src/kernels/xe/native_mmvq.cpp src/kernels/xe/native_mmvq_wide.cpp
                                     src/kernels/xe/native_mmvq_wide2.cpp
                                     src/kernels/xe/rope.cpp

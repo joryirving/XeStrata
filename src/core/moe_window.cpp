@@ -3,6 +3,7 @@
 // src/core/moe_window.cpp - the routed experts of a decode window, for every MoE model (moe_window.hpp).
 #include "strata/core/moe_window.hpp"
 
+#include "strata/core/contrib_trace.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/latent_share.hpp"
 #include "strata/core/runtime.hpp"
@@ -929,6 +930,8 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
             else
                 copy_from_mapped(parts, ymiss, (int64_t) n * K * N, cs);
         }
+        if (ContribTrace::instance().device_ok() && !latent_)   // XESTRATA_CONTRIB_DUMP: the GPU lanes' rows (wide
+            ContribTrace::instance().launch_hits(layer, tb, n, hit_out(tb), N, K, cs);   // hit_out rows skip latent
     } catch (const std::exception& e) {
         err = "moe window, MoE layer " + std::to_string(layer) + ": " + e.what();
         return false;
@@ -1066,6 +1069,10 @@ void MoeWindow::answer(uint32_t want, int grp, int groups, int tb, int n, int64_
     if (pool != nullptr)
         pool(user, h_x_ + (size_t) tb * sh_.n_embd, h_ids_ + (size_t) tb * sh_.k, h_w_ + (size_t) tb * sh_.k,
              n, sh_.k, h_ymiss_ + (size_t) tb * sh_.k * sh_.n_embd, tb, layer);
+    if (ContribTrace::instance().enabled())   // XESTRATA_CONTRIB_DUMP: the CPU lanes' rows as the host wrote them
+        ContribTrace::instance().host_rows(layer, tb, n, h_ymiss_ + (size_t) tb * sh_.k * sh_.n_embd,
+                                           h_ids_ + (size_t) tb * sh_.k, h_w_ + (size_t) tb * sh_.k, sh_.n_embd,
+                                           sh_.k);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     _mm_sfence();
     if (*(volatile uint32_t*) h_flagA_ != want) {   // the pool did not publish a plan: an empty one
