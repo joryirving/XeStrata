@@ -930,8 +930,10 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
             else
                 copy_from_mapped(parts, ymiss, (int64_t) n * K * N, cs);
         }
-        if (ContribTrace::instance().device_ok() && !latent_)   // XESTRATA_CONTRIB_DUMP: the GPU lanes' rows (wide
-            ContribTrace::instance().launch_hits(layer, tb, n, hit_out(tb), N, K, cs);   // hit_out rows skip latent
+        // XESTRATA_CONTRIB_DUMP: the GPU lanes' rows (`hit_out` is experts()'s tb-offset local, moe_window.cpp:736;
+        // wide latent rows are skipped by the guard)
+        if (ContribTrace::instance().device_ok() && !latent_)
+            ContribTrace::instance().launch_hits(layer, tb, n, hit_out, N, K, cs);
     } catch (const std::exception& e) {
         err = "moe window, MoE layer " + std::to_string(layer) + ": " + e.what();
         return false;
