@@ -5,7 +5,7 @@
 #include "strata/core/contrib_trace.hpp"
 
 #include "strata/core/gpu.hpp"
-#include "strata/kernels/contrib_sums.hpp"
+#include "strata/kernels/elementwise.hpp"
 #include "strata/platform/env.hpp"
 
 #include <cstdlib>

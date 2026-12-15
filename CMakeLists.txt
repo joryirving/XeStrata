@@ -587,8 +587,7 @@ if(STRATA_ENABLE_XE)
   add_executable(strata-load src/core/load_main.cpp)
   target_link_libraries(strata-load PRIVATE strata_core)
 
-  add_library(strata_kernels STATIC src/kernels/xe/elementwise.cpp src/kernels/xe/contrib_sums.cpp
-                                    src/kernels/xe/iq_kernels.cpp
+  add_library(strata_kernels STATIC src/kernels/xe/elementwise.cpp src/kernels/xe/iq_kernels.cpp
                                     src/kernels/xe/native_mmvq.cpp src/kernels/xe/native_mmvq_wide.cpp
                                     src/kernels/xe/native_mmvq_wide2.cpp
                                     src/kernels/xe/rope.cpp

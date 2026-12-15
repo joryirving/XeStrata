@@ -74,6 +74,11 @@ void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* str
 /// `*flag = value` from the device, behind the stream's earlier work (a copy's landing told through mapped host
 /// memory: `flag` is its device alias), with a system-scope fence before the store.
 void mapped_flag_store(uint32_t* flag, uint32_t value, void* stream);
+/// XESTRATA_CONTRIB_DUMP diagnostics: `rows` ordered sums of `N` floats each - row r of `src` (ld `ld`) summed
+/// into mapped host float `dst[r]` (the host reads it after its queue sync).  One work-group per row, a fixed
+/// 128-lane stride and halving fold: the same row bits always give the same sum bits, so a difference between
+/// two runs is a changed row, never a changed order.  Determinism, not speed; launches in stream order.
+void contrib_row_sums(const float* src, float* dst, int64_t rows, int64_t N, int64_t ld, void* stream);
 /// Up to 8 copies from mapped host memory in one launch: `words` 4-byte words each (16 bytes a load where both ends
 /// are 16-byte aligned and the count a multiple of 4).  Graph-capturable.
 struct MappedCopy {

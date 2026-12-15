@@ -246,4 +246,33 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
         }
     });
 }
+
+class ContribRowSumsKernel;   // asked for nothing: 128 lanes fixed, no probe
+
+void contrib_row_sums(const float* src, float* dst, int64_t rows, int64_t N, int64_t ld, void* stream) {
+    if (rows <= 0 || N <= 0) return;
+    const int n = (int) N;
+    constexpr int kLanes = 128;
+    queue_for(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> part(sycl::range<1>(kLanes), h);
+        h.parallel_for<ContribRowSumsKernel>(
+            sycl::nd_range<1>((size_t) rows * kLanes, kLanes), [=](sycl::nd_item<1> it) {
+                const int64_t row = (int64_t) it.get_group(0);
+                const int lane = (int) it.get_local_id(0);
+                const float* r = src + row * ld;
+                float acc = 0.0f;
+                for (int i = lane; i < n; i += kLanes) acc += r[i];
+                part[lane] = acc;
+                sycl::group_barrier(it.get_group());
+                for (int off = kLanes / 2; off > 0; off >>= 1) {
+                    if (lane < off) part[lane] += part[lane + off];
+                    sycl::group_barrier(it.get_group());
+                }
+                if (lane == 0) {   // the store lands after the group, visible to the host behind its queue sync
+                    sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+                    reinterpret_cast<volatile float*>(dst)[row] = part[0];
+                }
+            });
+    });
+}
 }  // namespace strata::kernels
