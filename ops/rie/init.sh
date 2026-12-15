@@ -123,6 +123,8 @@ VRAM_ARG=""; [ -n "$RIE_VRAM_RESERVE_MIB" ] && VRAM_ARG=",
 # long-prompt throughput) so the refill cost can be A/B'd live. Empty = borrow.
 RIE_NO_PREFILL_BORROW="${RIE_NO_PREFILL_BORROW:-}"
 BORROW_ARG=""; [ -n "$RIE_NO_PREFILL_BORROW" ] && BORROW_ARG=", \"--no-prefill-borrow\""
+# RIE_ENGINE_EXTRA=", \"--flag\", \"val\"" (diagnostic arms only): extra engine args, empty in the canonical config
+EXTRA_ARG=""; [ -n "$RIE_ENGINE_EXTRA" ] && EXTRA_ARG="$RIE_ENGINE_EXTRA"
 # Drafter lever for the off/mtp/dflash2 comparison (operator 2026-12-13).
 # Default "mtp" reproduces every number measured to date.  The engine's own
 # fallback (generate.cpp: --draft dflash2 that cannot load degrades to mtp,
@@ -167,7 +169,7 @@ cat > "$RIE_CFG" <<EOF
     "--mtp", "$RIE_MTP",
     ${DRAFT_LINE},
     "--kv", "$RIE_KV",
-    "--max-context", "$RIE_MAXCTX"${RES_ARG}${VRAM_ARG}${BORROW_ARG}
+    "--max-context", "$RIE_MAXCTX"${RES_ARG}${VRAM_ARG}${BORROW_ARG}${EXTRA_ARG}
   ],
   "cwd": "/data/rie/state",
   "log": "$RIE_DATA/engine.log",
