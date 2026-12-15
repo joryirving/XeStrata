@@ -2146,7 +2146,11 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 }
             }
         }
-        if (ContribTrace::instance().device_ok()) {   // XESTRATA_CONTRIB_DUMP: the combined row, then this layer's sync
+        if (ContribTrace::instance().device_ok()) {   // XESTRATA_CONTRIB_DUMP: the combine's other inputs and its
+            // output row, then this layer's sync (the staging read before the next layer rewrites any of these)
+            ContribTrace::instance().launch(8, l, tb, n, shared_ + (size_t) tb * N, N, cs);
+            ContribTrace::instance().launch(9, l, tb, n, w_ + (size_t) tb * K, K, cs);
+            ContribTrace::instance().launch(12, l, tb, n, sh_g_ + tb, 1, cs);
             ContribTrace::instance().launch(3, l, tb, n, bo_ + tb * N, N, cs);
             ContribTrace::instance().flush(cs);
         }

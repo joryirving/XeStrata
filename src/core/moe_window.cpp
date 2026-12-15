@@ -931,9 +931,11 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
                 copy_from_mapped(parts, ymiss, (int64_t) n * K * N, cs);
         }
         // XESTRATA_CONTRIB_DUMP: the GPU lanes' rows (`hit_out` is experts()'s tb-offset local, moe_window.cpp:736;
-        // wide latent rows are skipped by the guard)
-        if (ContribTrace::instance().device_ok() && !latent_)
+        // wide latent rows are skipped by the guard) and the parts rows as this stream copied the CPU share in
+        if (ContribTrace::instance().device_ok() && !latent_) {
             ContribTrace::instance().launch(2, layer, tb, n, hit_out, N, cs);
+            ContribTrace::instance().launch(11, layer, tb, n, parts, N, cs);
+        }
     } catch (const std::exception& e) {
         err = "moe window, MoE layer " + std::to_string(layer) + ": " + e.what();
         return false;
@@ -1086,6 +1088,10 @@ void MoeWindow::answer(uint32_t want, int grp, int groups, int tb, int n, int64_
         std::atomic_thread_fence(std::memory_order_seq_cst);
         *(volatile uint32_t*) h_flagA_ = want;
         raise_flag_b_ordered(want);   // behind any copy still queued from an earlier ring
+        if (ContribTrace::instance().enabled())
+            ContribTrace::instance().host_plan(layer, grp, nullptr);   // XESTRATA_CONTRIB_DUMP: an empty plan
+    } else if (ContribTrace::instance().enabled()) {   // the pool's four plan counters for this group
+        ContribTrace::instance().host_plan(layer, grp, h_plan_ + (size_t) grp * (size_t) plan_i32_);
     }
     *(volatile uint32_t*) h_flag_ = want;
 }

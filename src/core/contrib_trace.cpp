@@ -55,11 +55,15 @@ bool ContribTrace::ensure(std::int64_t max_t, std::int64_t k) {
     if (s_[2].h != nullptr) return false;   // first sizing only in practice (max_t is fixed)
     const std::int64_t rows = max_t * k, tok = max_t;
     if (!mapped_alloc(sizeof(float) * static_cast<std::size_t>(rows), (void**) &s_[2].h, (void**) &s_[2].m) ||
+        !mapped_alloc(sizeof(float) * static_cast<std::size_t>(rows), (void**) &s_[11].h, (void**) &s_[11].m) ||
         !mapped_alloc(sizeof(float) * static_cast<std::size_t>(tok), (void**) &s_[3].h, (void**) &s_[3].m) ||
         !mapped_alloc(sizeof(float) * static_cast<std::size_t>(tok), (void**) &s_[4].h, (void**) &s_[4].m) ||
         !mapped_alloc(sizeof(float) * static_cast<std::size_t>(tok), (void**) &s_[5].h, (void**) &s_[5].m) ||
         !mapped_alloc(sizeof(float) * static_cast<std::size_t>(tok), (void**) &s_[6].h, (void**) &s_[6].m) ||
-        !mapped_alloc(sizeof(float) * static_cast<std::size_t>(tok), (void**) &s_[7].h, (void**) &s_[7].m)) {
+        !mapped_alloc(sizeof(float) * static_cast<std::size_t>(tok), (void**) &s_[7].h, (void**) &s_[7].m) ||
+        !mapped_alloc(sizeof(float) * static_cast<std::size_t>(tok), (void**) &s_[8].h, (void**) &s_[8].m) ||
+        !mapped_alloc(sizeof(float) * static_cast<std::size_t>(tok), (void**) &s_[9].h, (void**) &s_[9].m) ||
+        !mapped_alloc(sizeof(float) * static_cast<std::size_t>(tok), (void**) &s_[12].h, (void**) &s_[12].m)) {
         alloc_failed_ = true;
         return false;
     }
@@ -97,20 +101,39 @@ void ContribTrace::host_rows(std::int64_t layer, std::int32_t tb, std::int32_t n
     if (!device_ok_) drain_locked();   // captured mode: nothing to wait for, write now
 }
 
+void ContribTrace::host_plan(std::int64_t layer, int grp, const std::int32_t* counts) {
+    if (!on_) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (std::int32_t j = 0; j < 4; ++j) {
+        ContribRecord r;
+        r.win = win_;
+        r.pos = pos_;
+        r.layer = (std::int32_t) layer;
+        r.stage = 10;
+        r.t = 0;   // PLAN is per (window, layer, group); the group rides as the weight
+        r.expert = j;
+        r.weight = static_cast<float>(grp);
+        r.sum = counts != nullptr ? static_cast<double>(counts[j]) : 0.0;
+        pend_.push_back(r);
+    }
+    if (!device_ok_) drain_locked();
+}
+
 void ContribTrace::launch(std::int32_t stage, std::int64_t layer, std::int32_t tb, std::int32_t n, const float* p,
                           std::int64_t width, gpu::Stream cs) {
     if (!on_ || !device_ok_) return;
     std::lock_guard<std::mutex> lk(mu_);
-    if (alloc_failed_ || stage < 2 || stage > 7) return;
+    if (alloc_failed_ || stage < 2 || stage > 12) return;
     Slot& s = s_[stage];
     if (s.h == nullptr) return;
-    const std::int64_t rows = stage == 2 ? (std::int64_t) n * K_ : (std::int64_t) n;
-    const std::int64_t base = stage == 2 ? (std::int64_t) tb * K_ : (std::int64_t) tb;
-    if (base + rows > (stage == 2 ? cap_rows_ : cap_tok_)) return;
+    const bool wide = stage == 2 || stage == 11;   // K rows per token
+    const std::int64_t rows = wide ? (std::int64_t) n * K_ : (std::int64_t) n;
+    const std::int64_t base = wide ? (std::int64_t) tb * K_ : (std::int64_t) tb;
+    if (base + rows > (wide ? cap_rows_ : cap_tok_)) return;
     s.tb = tb;
     s.n = n;
     s.layer = layer;
-    s.k = stage == 2 ? (std::int32_t) K_ : 0;
+    s.k = wide ? (std::int32_t) K_ : 0;
     strata::kernels::contrib_row_sums(p, s.m, rows, width, width, cs);
 }
 
@@ -123,7 +146,7 @@ void ContribTrace::flush(gpu::Stream cs) {
     }
     if (!strata::gpu::stream_sync(cs)) return;   // diagnostics never fail a request
     std::lock_guard<std::mutex> lk(mu_);
-    for (std::int32_t stage = 2; stage <= 7; ++stage) {
+    for (std::int32_t stage = 2; stage <= 12; ++stage) {
         Slot& s = s_[stage];
         if (s.n <= 0) continue;
         const std::int32_t K = s.k > 0 ? s.k : 1;
@@ -135,7 +158,7 @@ void ContribTrace::flush(gpu::Stream cs) {
             x.layer = (std::int32_t) s.layer;
             x.stage = stage;
             x.t = s.tb + (s.k > 0 ? (std::int32_t)(r / K) : (std::int32_t) r);
-            x.expert = s.k > 0 ? (std::int32_t)(r % K) : -1;   // HITS: the route slot j
+            x.expert = s.k > 0 ? (std::int32_t)(r % K) : -1;   // HITS/PARTS: the route slot j
             x.sum = s.h[r];
             pend_.push_back(x);
         }

@@ -8,6 +8,11 @@
 //   4 ATTN    attn32_ before the o-projection (the QSA layers; the GDN layers carry no stage 4)
 //   6 MIXATT  mixed_ after gr_read_group(1): attention's output folded into the stream
 //   7 LOGITS  the router's logits before the top-10
+//   8 SHARED  the shared expert's down rows (combine's shared term, unscaled when the gate folds in)
+//   9 WDEV    the device's per-token route weights (the rows the doorbell copies for the pool)
+//  12 SHGATE  the shared gate's scalar (the combine scales the shared rows by it when STRATA_LFUSE_GATE folds)
+//  11 PARTS  the parts rows as the device copied them out of the mapped h_ymiss (combine's CPU-lane reads)
+//  10 PLAN    the pool's published plan counters (host): [0..3] per (layer, group), the lane membership
 //   3 BO      the combine's output row
 // Comparing the same (win,pos,layer,t[,slot]) across two identical requests localizes the first divergence to a
 // segment between two anchors: a differing checksum is a differing row (the device sums fold in a fixed order,
@@ -33,9 +38,10 @@ struct ContribRecord {
     std::uint32_t win = 0;    ///< window ordinal within the process (both runs count alike)
     std::uint32_t pos = 0;    ///< the window's pos0
     std::int32_t layer = -1;
-    std::int32_t stage = 0;   ///< 1 HOST row, 2 HITS row, 3 BO row, 4 ATTN row, 5 MIXIN, 6 MIXATT, 7 LOGITS
+    std::int32_t stage = 0;   ///< 1 HOST, 2 HITS, 3 BO, 4 ATTN, 5 MIXIN, 6 MIXATT, 7 LOGITS, 8 SHARED, 9 WDEV,
+                              ///< 10 PLAN, 11 PARTS, 12 SHGATE
     std::int32_t t = 0;       ///< the record's token (absolute position in the conversation)
-    std::int32_t expert = -1; ///< HOST: the routed expert; HITS: the route slot j; others: -1
+    std::int32_t expert = -1; ///< HOST: the routed expert; HITS/PARTS: the route slot j; PLAN: the counter index
     float weight = 0.0f;      ///< HOST: the router weight; others: unused
     double sum = 0.0;         ///< ordered float32 row sum (as double, no further folding)
 };
@@ -61,8 +67,12 @@ class ContribTrace {
     void host_rows(std::int64_t layer, std::int32_t tb, std::int32_t n, const float* ymiss, const std::int32_t* ids,
                    const float* w, std::int64_t N, std::int64_t K);
 
-    /// Launch a stage's device row sums on `cs` into its staging: stage 2 reads `n` * K rows of width `width`,
-    /// the others `n` rows.  No sync, no records yet.  One slot per stage: a layer launches each at most once.
+    /// From MoeWindow::answer after the pool published this group's plan (host): the four plan counters as records
+    /// (one per counter, expert = the counter index; the token is the group's window head).  Written at once.
+    void host_plan(std::int64_t layer, int grp, const std::int32_t* counts);
+
+    /// Launch a stage's device row sums on `cs` into its staging: stages 2 and 11 read `n` * K rows of width
+    /// `width`, the others `n` rows.  No sync, no records yet.  One slot per stage: a layer launches each once.
     void launch(std::int32_t stage, std::int64_t layer, std::int32_t tb, std::int32_t n, const float* p,
                 std::int64_t width, gpu::Stream cs);
 
@@ -89,8 +99,8 @@ class ContribTrace {
     std::uint32_t win_ = 0;
     std::uint32_t pos_ = 0;
     std::vector<ContribRecord> pend_;
-    Slot s_[8];               ///< indexed by stage
-    std::int64_t cap_rows_ = 0;   ///< HITS capacity (max_t * k)
+    Slot s_[16];              ///< indexed by stage
+    std::int64_t cap_rows_ = 0;   ///< HITS/PARTS capacity (max_t * k)
     std::int64_t cap_tok_ = 0;    ///< the others' capacity (max_t)
     std::int64_t K_ = 0;
 };
