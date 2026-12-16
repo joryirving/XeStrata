@@ -39,7 +39,7 @@
 
 #include "strata/core/vmm.hpp"
 
-namespace strata::gpu { struct VmemSegment; }
+namespace strata::gpu { struct VmemSegment; using Stream = void*; }
 
 namespace strata::core {
 
@@ -253,7 +253,9 @@ public:
     };
     /// Queues a batch of independent slot fills on the default stream through `gpu::copy_batch_async` (CUDA 13+
     /// batched DMA where available, individual `copy_async` elsewhere); callers finish with `sync_queued`.
-    bool fill_slots_queued_batch(const std::vector<BatchFill>& items, std::string& err);
+    /// `s` (serve's deferred slot refill, generate.cpp): queue on that stream instead — the caller orders it with
+    /// events; the arena is device memory, copyable from any stream of its device.
+    bool fill_slots_queued_batch(const std::vector<BatchFill>& items, std::string& err, strata::gpu::Stream s = nullptr);
     bool sync_queued(std::string& err);
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS

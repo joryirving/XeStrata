@@ -1090,6 +1090,10 @@ struct FillBuf {
 /// unpinned or transient blobs stage through `fill_tmp`'s double-buffered pinned ring with parallel CPU copies for
 /// non-transient mmap blobs so page faults, host copies, and PCIe DMA overlap without passing pageable memory to the
 /// GPU runtime.
+/// `s` (serve's deferred slot refill): queue every copy on that stream instead of the default one, so the slots a
+/// batched read lent fill while the first verify windows run ahead of them (the residency table waits for the
+/// event; the ring's own events follow `s`).  `fill_tmp` must be the deferred path's own FillBuf: its ring events
+/// become `s`-ordered and must not be shared with default-stream fills.
 struct StagedFillItem {
     int64_t layer = 0;
     int64_t expert = 0;
@@ -1098,7 +1102,11 @@ struct StagedFillItem {
 
 bool fill_slots_staged(strata::core::ExpertCache& cache, const std::vector<StagedFillItem>& items,
                        strata::core::ExpertSource* srcp, FillBuf& fill_tmp, std::string& err,
-                       uint64_t* bytes_out = nullptr) {
+                       uint64_t* bytes_out = nullptr, strata::gpu::Stream s = nullptr);
+
+bool fill_slots_staged(strata::core::ExpertCache& cache, const std::vector<StagedFillItem>& items,
+                       strata::core::ExpertSource* srcp, FillBuf& fill_tmp, std::string& err,
+                       uint64_t* bytes_out, strata::gpu::Stream s) {
     if (items.empty()) return true;
     const auto& lay = strata::kernels::cpu::expert_layout();
     struct StageJob {
@@ -1127,7 +1135,7 @@ bool fill_slots_staged(strata::core::ExpertCache& cache, const std::vector<Stage
         }
         if (bytes_out != nullptr) *bytes_out += (uint64_t) nb;
     }
-    if (!direct.empty() && !cache.fill_slots_queued_batch(direct, err)) return false;
+    if (!direct.empty() && !cache.fill_slots_queued_batch(direct, err, s)) return false;
     if (!staged.empty()) {
         if (!any_transient && staged.size() > 1) {
             std::stable_sort(staged.begin(), staged.end(),
@@ -1200,8 +1208,8 @@ bool fill_slots_staged(strata::core::ExpertCache& cache, const std::vector<Stage
                     const StageJob& j = staged[off + k];
                     batch.push_back({j.item.slot, fill_tmp.ring_slot((int) (h * half + k)), j.nb});
                 }
-                if (!cache.fill_slots_queued_batch(batch, err)) return false;
-                if (!strata::gpu::event_record(fill_tmp.ring_ev[h], nullptr)) {
+                if (!cache.fill_slots_queued_batch(batch, err, s)) return false;
+                if (!strata::gpu::event_record(fill_tmp.ring_ev[h], s)) {
                     err = std::string("FillBuf ring event record failed: ") + strata::gpu::last_error();
                     return false;
                 }
@@ -11941,6 +11949,96 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata trace: %s %lld %lld %.1f ms\n", what, a, b, ms);   // (upstream 91d4d7ff8)
             std::fflush(stderr);
         };
+            // ---- XESTRATA_REFILL_ASYNC=1: the deferred slot refill.  The batched read borrows the cache's top
+            // slots for its buffers and the evicted experts are copied back after it - ~2026 slots, ~12 GB, 237 ms
+            // measured steady on Layla (XESTRATA_SERVE_TIMING) - and since those copies queue on the default
+            // stream, the first verify window waited behind every one of them.  Deferred: the host bookkeeping
+            // (finish_loan, plan_lend_refill, host_res) still completes before the windows - the table says every
+            // refilling expert is NOT in VRAM, exactly the truth - but the copies run on a worker thread over a
+            // dedicated copy stream, and the residency table uploads only once its event lands.  The first windows
+            // run cold experts on the CPU (they are the coldest in the cache; the windows already handle a miss);
+            // TTFT stops paying the refill, the GPU pays it beside the decode.  The shared fill_tmp ring must not
+            // serve two streams at once, so the worker stages through its own buffer and the adaptive tier's round
+            // waits while the refill is in flight (refill_poll).  A failed copy retries once synchronously: the
+            // second pass copies the same bytes into the same slots, harmless because the residency table keeps
+            // those experts CPU-side the whole time.
+            static const bool refill_async_on = [] {
+                const char* v = strata::env_get("REFILL_ASYNC");
+                return v != nullptr && v[0] == '1';
+            }();
+            FillBuf fill_ref;   // the deferred worker's own staging ring (never shared with the default stream)
+            std::mutex refill_mtx;
+            std::condition_variable refill_cv;
+            bool refill_pending = false, refill_worker_failed = false, refill_async_dead = false;
+            std::string refill_werr;
+            std::thread refill_worker;
+            strata::gpu::Stream refill_stream = nullptr;
+            strata::gpu::Event* refill_ev = nullptr;
+            std::vector<StagedFillItem> refill_items;
+            auto refill_worker_run = [&](std::vector<StagedFillItem> items) {
+                const strata::core::OnDevice on(0);
+                std::string e;
+                bool ok = fill_slots_staged(xcache, items, srcp, fill_ref, e, nullptr, refill_stream);
+                if (ok && !strata::gpu::event_record(refill_ev, refill_stream))
+                    ok = false, e = "refill: the copy stream's event failed: " + std::string(strata::gpu::last_error());
+                std::lock_guard<std::mutex> lk(refill_mtx);
+                refill_worker_failed = !ok;
+                if (!ok) refill_werr = std::move(e);
+                refill_cv.notify_all();
+            };
+            // the residency upload once the worker's copies have landed; false = still in flight.  On a failed
+            // copy pass it retries the whole batch synchronously (the same bytes, the same slots) and only then
+            // gives the slots back to the table.
+            auto refill_poll = [&]() -> bool {
+                bool failed = false;
+                {
+                    std::lock_guard<std::mutex> lk(refill_mtx);
+                    if (!refill_pending) return true;
+                    // a worker that failed before recording the event is Done by its flag alone: the retry lands
+                    // the bytes; waiting on an event that will never be recorded would spin to the next flush
+                    const bool ev_done = refill_worker_failed || strata::gpu::event_status(refill_ev) ==
+                                                                            strata::gpu::Status::Done;
+                    if (!ev_done) return false;
+                    if (refill_worker.joinable()) refill_worker.join();
+                    failed = refill_worker_failed;
+                }
+                auto give_up = [&](const char* stage) -> bool {
+                    std::fprintf(stderr, "xestrata serve: deferred slot refill %s (%s); the engine stops\n", stage,
+                                 refill_werr.c_str());
+                    std::printf("ERR refilling a lent slot failed: %s\n", refill_werr.c_str());
+                    return false;
+                };
+                if (failed) {
+                    if (!strata::gpu::stream_sync(refill_stream))   // drain anything the worker had queued
+                        return give_up("stream drain after the async pass");
+                    if (!fill_slots_staged(xcache, refill_items, srcp, fill_ref, refill_werr))
+                        return give_up("retry failed after the async pass");
+                    refill_async_dead = true;   // no more async passes this session
+                    std::fprintf(stderr, "xestrata serve: deferred slot refill recovered synchronously\n");
+                } else if (strata::env_get("SERVE_TIMING") != nullptr)
+                    std::fprintf(stderr, "xestrata serve: refill timing: deferred %zu slots landed\n",
+                                 refill_items.size());
+                {
+                    std::lock_guard<std::mutex> lk(refill_mtx);
+                    refill_pending = false;
+                }
+                res_upload();
+                return true;
+            };
+            auto refill_flush_pending = [&]() -> bool {
+                {
+                    std::unique_lock<std::mutex> lk(refill_mtx);
+                    if (!refill_pending) return true;
+                    refill_cv.wait(lk, [] { return !refill_worker_failed; });
+                }
+                if (!strata::gpu::event_sync(refill_ev)) {
+                    refill_werr = "refill flush: the copy stream failed: " + std::string(strata::gpu::last_error());
+                    std::printf("ERR refilling a lent slot failed: %s\n", refill_werr.c_str());
+                    return false;
+                }
+                if (!refill_poll()) return false;   // covers a failed worker's synchronous retry
+                return true;
+            };
         {
             // Check the reserve once everything is allocated.
             size_t free_b = 0, total_b = 0;
@@ -13749,7 +13847,10 @@ int main(int argc, char** argv) {
                     (void) conv_arena.run_idle_gap(drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, src,
                                                    [&] { return in.has_pending(); });
                 }
-                if (!in.next(line)) break;
+                if (!in.next(line)) {
+                    if (!refill_flush_pending()) break;   // a deferred slot refill lands before the session closes
+                    break;
+                }
             }
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot
@@ -14595,6 +14696,7 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+            if (!refill_flush_pending()) return 1;   // the last turn's deferred slot refill lands before this one reads
             auto kv_quiesce = adapt_quiesce;
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
                 // a failed growth may leave the tier half-changed: the engine stops (as for any device failure)
@@ -15401,8 +15503,43 @@ int main(int argc, char** argv) {
                 return st;
             };
             std::vector<std::vector<int64_t>> lend_seen(stages.size() + 1);
-            auto refill = [&](std::string& e) -> bool {
+            auto refill = [&](std::string& e, bool defer = false) -> bool {
                 if (lent_now.empty()) return true;
+                if (defer) {   // the request's last refill: the windows wait for none of it (see above)
+                    if (!refill_async_on || refill_async_dead || !stages.empty() || fill_ref.init_ring() < 2)
+                        return refill(e);
+                    if (!refill_flush_pending()) return false;
+                    if (refill_stream == nullptr) refill_stream = strata::gpu::stream_create_copy();
+                    if (refill_ev == nullptr &&
+                        (refill_stream == nullptr || !strata::gpu::event_create(&refill_ev))) {
+                        refill_async_dead = true;   // said once; the refills go on the blocking way
+                        std::fprintf(stderr, "xestrata serve: deferred slot refill unavailable (%s), refilling inline\n",
+                                     strata::gpu::last_error());
+                        return refill(e);
+                    }
+                    // The adaptive tier cannot touch a refilling slot (its victims are residents; host_res says
+                    // these are not) and its job thread copies through src's own buffers, never a fill ring.
+                    tr("refill start (deferred)", (long long) lent_now.size());
+                    std::vector<strata::core::LendSlot> loan;
+                    for (const auto& item : lent_now) loan.push_back(item);   // one GPU: this cache's slots only
+                    if (!sp.finish_loan(e)) return false;
+                    strata::core::plan_lend_refill(loan, sp.stats().routed, lend_seen[0], host_res, g.n_expert,
+                                                   xcache, *srcp);
+                    refill_items.clear();
+                    refill_items.reserve(loan.size());
+                    for (const auto& [i, slot] : loan) refill_items.push_back({i / g.n_expert, i % g.n_expert, slot});
+                    for (const auto& [i, slot] : loan) host_res[(size_t) i] = slot;
+                    lent_now.clear();
+                    lent_chunk = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(refill_mtx);
+                        refill_worker_failed = false;
+                        refill_werr.clear();
+                        refill_pending = true;
+                    }
+                    refill_worker = std::thread(refill_worker_run, refill_items);
+                    return true;
+                }
                 // XESTRATA_SERVE_TIMING: how much of the batched read's fixed cost is the slot refill itself
                 // (the deferred-refill design: this runs on the critical path between the last prompt token
                 // and the first window).
@@ -15956,7 +16093,7 @@ int main(int argc, char** argv) {
             }
             static const bool stw_dbg = strata::env_get("SERVE_TIMING") != nullptr;
             const auto tref = Clock::now();
-            if (!refill(err)) {
+            if (!refill(err, /*defer=*/true)) {   // XESTRATA_REFILL_ASYNC: the windows wait for none of it
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
             }
@@ -16765,10 +16902,12 @@ int main(int argc, char** argv) {
                         }
                     }
                     // --adapt-async: the verdict's tick, once the drafter's chain is launched (off its critical path)
-                    if (!last && ajob && !adapt_tick(false)) return die("an adaptive refill failed");
+                    // (a deferred slot refill in flight holds the adaptive round: pl_run is this thread too)
+                    if (!last && ajob && !refill_pending && !adapt_tick(false)) return die("an adaptive refill failed");
                     if (last) ending = true;
                 }
                 pl_drain();   // nothing in flight: both stages' commits and the drafter have landed
+                if (!refill_poll()) return 1;   // the deferred refill lands at the loop's end if it is going to
                 strata::core::diag_pipeline_fn().store(nullptr);
                 // --adapt-async: both stages idle now: the copies still due are queued and the round in flight goes on
                 // unfenced (the INVARIANT at pl_drain: a checkpoint, a park, the serial loop and the next request find
@@ -17052,6 +17191,7 @@ int main(int argc, char** argv) {
                         strata::core::ram_adapt_round(drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert,
                                                       src, ram_adapt_n);
                 }
+                if (!refill_poll()) return 1;   // the deferred refill's table lands when its copies do; false = in flight
                 if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
@@ -18041,6 +18181,7 @@ int main(int argc, char** argv) {
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
                               (long long) chain_drafts, (long long) sfx_ok, (long long) sfx_drafts, (long long) dec_windows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+            if (!refill_flush_pending()) return 1;   // the deferred refill lands before the request's end
             strata::program::print_done({produced_n, n, prompt_ms, decode_ms, finish, draft_accepted, draft_offered,
                                          resume, req_hits, req_look, (int64_t) (src.ram_reads() - ram0),
                                          (int64_t) (src.file_reads() - files0),

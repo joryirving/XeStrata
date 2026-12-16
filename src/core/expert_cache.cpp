@@ -1120,7 +1120,8 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
     return true;
 }
 
-bool ExpertCache::fill_slots_queued_batch(const std::vector<BatchFill>& items, std::string& err) {
+bool ExpertCache::fill_slots_queued_batch(const std::vector<BatchFill>& items, std::string& err,
+                                          strata::gpu::Stream s) {
     if (items.empty()) return true;
     std::vector<strata::gpu::CopyOp> ops;
     ops.reserve(items.size());
@@ -1135,7 +1136,7 @@ bool ExpertCache::fill_slots_queued_batch(const std::vector<BatchFill>& items, s
         }
         ops.push_back(strata::gpu::CopyOp{dst, it.host_blob, n});
     }
-    if (!strata::gpu::copy_batch_async(ops.data(), ops.size(), nullptr, "ExpertCache batch fill")) {
+    if (!strata::gpu::copy_batch_async(ops.data(), ops.size(), s, "ExpertCache batch fill")) {
         err = std::string("ExpertCache::fill_slots_queued_batch: ") + strata::gpu::last_error();
         return false;
     }
