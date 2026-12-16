@@ -12029,7 +12029,7 @@ int main(int argc, char** argv) {
                 {
                     std::unique_lock<std::mutex> lk(refill_mtx);
                     if (!refill_pending) return true;
-                    refill_cv.wait(lk, [] { return !refill_worker_failed; });
+                    refill_cv.wait(lk, [&] { return !refill_worker_failed; });
                 }
                 if (!strata::gpu::event_sync(refill_ev)) {
                     refill_werr = "refill flush: the copy stream failed: " + std::string(strata::gpu::last_error());
@@ -15503,7 +15503,7 @@ int main(int argc, char** argv) {
                 return st;
             };
             std::vector<std::vector<int64_t>> lend_seen(stages.size() + 1);
-            auto refill = [&](std::string& e, bool defer = false) -> bool {
+            std::function<bool(std::string&, bool)> refill = [&](std::string& e, bool defer = false) -> bool {
                 if (lent_now.empty()) return true;
                 if (defer) {   // the request's last refill: the windows wait for none of it (see above)
                     if (!refill_async_on || refill_async_dead || !stages.empty() || fill_ref.init_ring() < 2)
