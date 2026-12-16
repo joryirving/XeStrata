@@ -11961,11 +11961,16 @@ int main(int argc, char** argv) {
             // serve two streams at once, so the worker stages through its own buffer and the adaptive tier's round
             // waits while the refill is in flight (refill_poll).  A failed copy retries once synchronously: the
             // second pass copies the same bytes into the same slots, harmless because the residency table keeps
-            // those experts CPU-side the whole time.
-            static const bool refill_async_on = [] {
+            // those experts CPU-side the whole time.  MODE: 1 = the worker copies over a dedicated copy stream
+            // (measured the TTFT win on Layla but faulted the Arc's copy engine five times in 28 min - xe CAT-error
+            // class, see repo-bench refill-async-ab.json);  2 = the worker queues on the DEFAULT stream like every
+            // canonical fill ever done, the only difference being that the main thread runs the first windows
+            // instead of waiting - the same overlap the adaptive tier's swap copies have beside decode.
+            static const int refill_async_mode = [] {   // 1: worker + copy stream; 2: worker + DEFAULT stream
                 const char* v = strata::env_get("REFILL_ASYNC");
-                return v != nullptr && v[0] == '1';
+                return v == nullptr ? 0 : (v[0] == '2' ? 2 : v[0] == '1' ? 1 : 0);
             }();
+            const bool refill_async_on = refill_async_mode != 0;
             FillBuf fill_ref;   // the deferred worker's own staging ring (never shared with the default stream)
             std::mutex refill_mtx;
             std::condition_variable refill_cv;
@@ -11973,7 +11978,7 @@ int main(int argc, char** argv) {
                  refill_async_dead = false;
             std::string refill_werr;
             std::thread refill_worker;
-            strata::gpu::Stream refill_stream = nullptr;
+            strata::gpu::Stream refill_stream = nullptr;   // null in mode 2: the default stream, as canonical
             strata::gpu::Event* refill_ev = nullptr;
             std::vector<StagedFillItem> refill_items;
             auto refill_worker_run = [&](std::vector<StagedFillItem> items) {
@@ -15513,7 +15518,9 @@ int main(int argc, char** argv) {
                     if (!refill_async_on || refill_async_dead || !stages.empty() || fill_ref.init_ring() < 2)
                         return refill(e, false);
                     if (!refill_flush_pending()) return false;
-                    if (refill_stream == nullptr) refill_stream = strata::gpu::stream_create_copy();
+                    // mode 1 only: mode 2 keeps the null (default) stream, the copy-engine lane being what faulted
+                    if (refill_async_mode == 1 && refill_stream == nullptr)
+                        refill_stream = strata::gpu::stream_create_copy();
                     if (refill_ev == nullptr &&
                         (refill_stream == nullptr || !strata::gpu::event_create(&refill_ev))) {
                         refill_async_dead = true;   // said once; the refills go on the blocking way
@@ -15548,6 +15555,7 @@ int main(int argc, char** argv) {
                 // XESTRATA_SERVE_TIMING: how much of the batched read's fixed cost is the slot refill itself
                 // (the deferred-refill design: this runs on the critical path between the last prompt token
                 // and the first window).
+                if (refill_pending && !refill_flush_pending()) return false;   // never interleave with the worker
                 static const bool stwr = strata::env_get("SERVE_TIMING") != nullptr;
                 const Clock::time_point stwr_t0 = Clock::now();
                 size_t loan_total = 0;
