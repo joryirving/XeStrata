@@ -435,6 +435,27 @@ static int check_blob(const char* label, int l, const std::vector<uint8_t>& blob
             const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kIters;
             std::printf("          grouped bench: %d experts of %zu bytes a call, %.1f us, %.1f GB/s\n", kG, blob.size(), us,
                         (double) blob.size() * kG / us / 1e3);
+            // GROUPED_BENCH_MS (measuring): keep the same call in flight for MS more milliseconds, in chunks of
+            // kIters with one sync per chunk, so a gputop/observer sees a steady state and chunk min/mean/max says
+            // whether the read path drifts while it runs (the decode slow state, without the engine)
+            const char* ms_env = strata::env_get("GROUPED_BENCH_MS");
+            if (ms_env != nullptr && *ms_env != '\0') {
+                const auto stop_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::atoi(ms_env));
+                double best = 1e30, worst = 0.0, sum = 0.0;
+                long chunks = 0, total = 0;
+                while (std::chrono::steady_clock::now() < stop_at) {
+                    const auto c0 = std::chrono::steady_clock::now();
+                    for (int i = 0; i < kIters; ++i) call((int) ((total + i) % kSets));
+                    par::sync();
+                    const double cus =
+                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - c0).count() / kIters;
+                    const double cgb = (double) blob.size() * kG / cus / 1e3;
+                    best = cgb < best ? cgb : best; worst = cgb > worst ? cgb : worst; sum += cgb;
+                    ++chunks; total += kIters;
+                }
+                std::printf("          grouped bench sustained: %ld calls over %s ms, mean %.1f GB/s (min %.1f, max %.1f)\n",
+                            total, ms_env, sum / (double) chunks, best, worst);
+            }
         }
     }
     // (d) the CPU's canonical rows (canon_expert.hpp) against the GPU's grouped experts: the same bits, the NT tokens at
