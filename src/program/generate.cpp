@@ -15507,7 +15507,7 @@ int main(int argc, char** argv) {
                 if (lent_now.empty()) return true;
                 if (defer) {   // the request's last refill: the windows wait for none of it (see above)
                     if (!refill_async_on || refill_async_dead || !stages.empty() || fill_ref.init_ring() < 2)
-                        return refill(e);
+                        return refill(e, false);
                     if (!refill_flush_pending()) return false;
                     if (refill_stream == nullptr) refill_stream = strata::gpu::stream_create_copy();
                     if (refill_ev == nullptr &&
@@ -15515,7 +15515,7 @@ int main(int argc, char** argv) {
                         refill_async_dead = true;   // said once; the refills go on the blocking way
                         std::fprintf(stderr, "xestrata serve: deferred slot refill unavailable (%s), refilling inline\n",
                                      strata::gpu::last_error());
-                        return refill(e);
+                        return refill(e, false);
                     }
                     // The adaptive tier cannot touch a refilling slot (its victims are residents; host_res says
                     // these are not) and its job thread copies through src's own buffers, never a fill ring.
@@ -15582,7 +15582,7 @@ int main(int argc, char** argv) {
                                                     : std::min<int64_t>(o.prefill_chunk, (tokens + 255) / 256 * 256);
                 if (!lent_now.empty()) {
                     if (want <= lent_chunk) return true;
-                    if (!refill(e)) return false;
+                    if (!refill(e, false)) return false;
                 }
                 const int32_t first = std::max<int32_t>(lend_first, (int32_t) (xcache.slots() - lend_slots(want)));
                 if (want != sp.chunk() || first != lend_first_now) {
@@ -15686,7 +15686,7 @@ int main(int argc, char** argv) {
                         expanded = candidate > sp.chunk() && saved_ms > head_park_ms;
                     }
                     if (expanded) {
-                        if (!refill(e)) return false;
+                        if (!refill(e, false)) return false;
                         const auto t0 = Clock::now();
                         if (!mtp.park_head(e)) return false;
                         void* slab = nullptr;
@@ -16022,7 +16022,7 @@ int main(int argc, char** argv) {
                 err.clear();
                 const bool win = windows_ok(at, to);
                 const auto tpart = Clock::now();
-                if (win && !refill(err)) {
+                if (win && !refill(err, false)) {
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                     return 1;
                 }
