@@ -11969,7 +11969,8 @@ int main(int argc, char** argv) {
             FillBuf fill_ref;   // the deferred worker's own staging ring (never shared with the default stream)
             std::mutex refill_mtx;
             std::condition_variable refill_cv;
-            bool refill_pending = false, refill_worker_failed = false, refill_async_dead = false;
+            bool refill_pending = false, refill_worker_failed = false, refill_worker_done = false,
+                 refill_async_dead = false;
             std::string refill_werr;
             std::thread refill_worker;
             strata::gpu::Stream refill_stream = nullptr;
@@ -11983,6 +11984,7 @@ int main(int argc, char** argv) {
                     ok = false, e = "refill: the copy stream's event failed: " + std::string(strata::gpu::last_error());
                 std::lock_guard<std::mutex> lk(refill_mtx);
                 refill_worker_failed = !ok;
+                refill_worker_done = true;   // flush waits for this, not merely for the absence of failure
                 if (!ok) refill_werr = std::move(e);
                 refill_cv.notify_all();
             };
@@ -11990,16 +11992,18 @@ int main(int argc, char** argv) {
             // copy pass it retries the whole batch synchronously (the same bytes, the same slots) and only then
             // gives the slots back to the table.
             auto refill_poll = [&]() -> bool {
-                bool failed = false;
+                // never join while holding refill_mtx: the worker takes it at its exit (join-inside-lock deadlocks)
+                bool ev_done = false;
                 {
                     std::lock_guard<std::mutex> lk(refill_mtx);
                     if (!refill_pending) return true;
-                    // a worker that failed before recording the event is Done by its flag alone: the retry lands
-                    // the bytes; waiting on an event that will never be recorded would spin to the next flush
-                    const bool ev_done = refill_worker_failed || strata::gpu::event_status(refill_ev) ==
-                                                                            strata::gpu::Status::Done;
-                    if (!ev_done) return false;
-                    if (refill_worker.joinable()) refill_worker.join();
+                    ev_done = refill_worker_failed;   // a failed worker is Done by its flag alone: the retry lands
+                }                                    // the bytes; its event may never have been recorded
+                if (!ev_done && strata::gpu::event_status(refill_ev) != strata::gpu::Status::Done) return false;
+                if (refill_worker.joinable()) refill_worker.join();
+                bool failed = false;
+                {
+                    std::lock_guard<std::mutex> lk(refill_mtx);
                     failed = refill_worker_failed;
                 }
                 auto give_up = [&](const char* stage) -> bool {
@@ -12029,7 +12033,7 @@ int main(int argc, char** argv) {
                 {
                     std::unique_lock<std::mutex> lk(refill_mtx);
                     if (!refill_pending) return true;
-                    refill_cv.wait(lk, [&] { return !refill_worker_failed; });
+                    refill_cv.wait(lk, [&] { return refill_worker_done; });
                 }
                 if (!strata::gpu::event_sync(refill_ev)) {
                     refill_werr = "refill flush: the copy stream failed: " + std::string(strata::gpu::last_error());
@@ -15534,6 +15538,7 @@ int main(int argc, char** argv) {
                     {
                         std::lock_guard<std::mutex> lk(refill_mtx);
                         refill_worker_failed = false;
+                        refill_worker_done = false;
                         refill_werr.clear();
                         refill_pending = true;
                     }
