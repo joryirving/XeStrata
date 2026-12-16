@@ -11965,10 +11965,22 @@ int main(int argc, char** argv) {
             // (measured the TTFT win on Layla but faulted the Arc's copy engine five times in 28 min - xe CAT-error
             // class, see repo-bench refill-async-ab.json);  2 = the worker queues on the DEFAULT stream like every
             // canonical fill ever done, the only difference being that the main thread runs the first windows
-            // instead of waiting - the same overlap the adaptive tier's swap copies have beside decode.
-            static const int refill_async_mode = [] {   // 1: worker + copy stream; 2: worker + DEFAULT stream
+            // instead of waiting - the same overlap the adaptive tier's swap copies have beside decode. NO-GO measured
+            // 2026-12-16: a side thread submitting to the default queue races the engine's graph captures on that same
+            // queue ("every graph captured while nothing is in flight", generate.cpp's pl_prepare), and windows
+            // re-capture on shape change mid-request: std::terminate 4/4 boots (repo-bench refill-async-ab.json).
+            // 3 = NO worker thread at all: the copies ride the main thread, sliced onto the default stream BETWEEN verify
+            //   windows (refill_advance, once per decode round after its window launched). The first window waits for
+            //   zero copies like the threaded modes; every byte stays stream-ordered behind that window and ahead of the
+            //   next, so no side submitter ever meets a capture, and the fill ring has exactly one user.
+            static const int refill_async_mode = [] {   // 1: worker+copy stream; 2: worker+DEFAULT; 3: chunked, main thread
                 const char* v = strata::env_get("REFILL_ASYNC");
-                return v == nullptr ? 0 : (v[0] == '2' ? 2 : v[0] == '1' ? 1 : 0);
+                return v == nullptr ? 0 : (v[0] == '3' ? 3 : v[0] == '2' ? 2 : v[0] == '1' ? 1 : 0);
+            }();
+            const int refill_chunk = [] {   // mode 3: slots per decode round (~7.5 ms of H2D at 64 on Layla)
+                const char* v = strata::env_get("REFILL_CHUNK");
+                int n = v == nullptr ? 64 : (int) std::strtol(v, nullptr, 10);
+                return n < 8 ? 8 : (n > 512 ? 512 : n);
             }();
             const bool refill_async_on = refill_async_mode != 0;
             FillBuf fill_ref;   // the deferred worker's own staging ring (never shared with the default stream)
@@ -11981,6 +11993,41 @@ int main(int argc, char** argv) {
             strata::gpu::Stream refill_stream = nullptr;   // null in mode 2: the default stream, as canonical
             strata::gpu::Event* refill_ev = nullptr;
             std::vector<StagedFillItem> refill_items;
+            size_t refill_queued_n = 0;   // mode 3: how much of refill_items has reached the default stream
+            // mode 3's slice: queue the next chunk's copies on the DEFAULT stream from the main thread, after the round's
+            // window already launched (stream order: window, chunk, next window...). The last slice uploads the residency
+            // table behind them all on the same stream - it cannot lead its bytes.  A failed chunk retries the REST of
+            // the batch synchronously (same bytes, same slots, harmless while the table keeps them CPU-side) and then
+            // disables the lane; the request continues either way.
+            auto refill_advance = [&]() -> bool {
+                if (!refill_pending) return true;
+                const size_t n = refill_queued_n < (size_t) refill_chunk ? (size_t) refill_chunk
+                                                                         : refill_items.size() - refill_queued_n;
+                std::string e;
+                std::vector<StagedFillItem> chunk(refill_items.begin() + (long) refill_queued_n,
+                                                  refill_items.begin() + (long) (refill_queued_n + n));
+                if (fill_slots_staged(xcache, chunk, srcp, fill_ref, e, nullptr, nullptr)) {
+                    refill_queued_n += n;
+                    if (refill_queued_n < refill_items.size()) return true;
+                    res_upload();   // stream-ordered behind every slice's copies
+                    { std::lock_guard<std::mutex> lk(refill_mtx); refill_pending = false; }
+                    if (strata::env_get("SERVE_TIMING") != nullptr)
+                        std::fprintf(stderr, "xestrata serve: refill timing: deferred %zu slots landed\n",
+                                     refill_items.size());
+                    return true;
+                }
+                std::fprintf(stderr, "xestrata serve: deferred slot refill slice failed (%s); finishing it inline\n",
+                             e.c_str());
+                std::vector<StagedFillItem> rest(refill_items.begin() + (long) refill_queued_n, refill_items.end());
+                if (!fill_slots_staged(xcache, rest, srcp, fill_ref, e)) {   // blocking: drains the stream first
+                    std::printf("ERR refilling a lent slot failed: %s\n", e.c_str());
+                    return false;
+                }
+                refill_async_dead = true;
+                res_upload();
+                { std::lock_guard<std::mutex> lk(refill_mtx); refill_pending = false; }
+                return true;
+            };
             auto refill_worker_run = [&](std::vector<StagedFillItem> items) {
                 const strata::core::OnDevice on(0);
                 std::string e;
@@ -11999,6 +12046,7 @@ int main(int argc, char** argv) {
             // stream as res_upload's, so once the worker has queued them all (its done flag), the table upload
             // that follows is stream-ordered after every byte - the queue itself is the synchronisation.
             auto refill_poll = [&]() -> bool {
+                if (refill_async_mode == 3) return refill_advance();   // the per-round slice is this mode's "poll"
                 // never join while holding refill_mtx: the worker takes it at its exit (join-inside-lock deadlocks)
                 bool ev_done = false;
                 {
@@ -12039,6 +12087,15 @@ int main(int argc, char** argv) {
                 return true;
             };
             auto refill_flush_pending = [&]() -> bool {
+                if (refill_async_mode == 3) {   // no worker, no event: finish the slices and drain the one stream
+                    while (refill_pending && !refill_advance()) return false;
+                    if (!strata::gpu::stream_sync(nullptr)) {
+                        refill_werr = "refill flush: the default stream failed: " + std::string(strata::gpu::last_error());
+                        std::printf("ERR refilling a lent slot failed: %s\n", refill_werr.c_str());
+                        return false;
+                    }
+                    return true;
+                }
                 {
                     std::unique_lock<std::mutex> lk(refill_mtx);
                     if (!refill_pending) return true;
@@ -15553,6 +15610,7 @@ int main(int argc, char** argv) {
                         refill_werr.clear();
                         refill_pending = true;
                     }
+                    if (refill_async_mode == 3) { refill_queued_n = 0; return true; }   // sliced out per round below
                     refill_worker = std::thread(refill_worker_run, refill_items);
                     return true;
                 }
@@ -16919,8 +16977,10 @@ int main(int argc, char** argv) {
                         }
                     }
                     // --adapt-async: the verdict's tick, once the drafter's chain is launched (off its critical path)
-                    // (a deferred slot refill in flight holds the adaptive round: pl_run is this thread too)
-                    if (!last && ajob && !refill_pending && !adapt_tick(false)) return die("an adaptive refill failed");
+                    // (a deferred slot refill in flight holds the adaptive round: pl_run is this thread too; mode 3 has
+                    // no worker and no shared ring - its slices ride this very thread - so the adaptive round is not held)
+                    if (!last && ajob && (!refill_pending || refill_async_mode == 3) && !adapt_tick(false)) return die("an adaptive refill failed");
+                    if (refill_pending && refill_async_mode == 3 && !refill_advance()) return die("a chunked slot refill failed");
                     if (last) ending = true;
                 }
                 pl_drain();   // nothing in flight: both stages' commits and the drafter have landed
@@ -17194,6 +17254,9 @@ int main(int argc, char** argv) {
                 // layer, the largest difference first (choose_ram_swaps).  A pair whose incoming expert still sits in
                 // a stage buffer is copied out of it; n caps the others, one blob read each, on this thread.  The RAM
                 // stays the same size, and the routing, the weights and the VRAM tier's own rule are untouched.
+                // mode 3: this round's window has launched, so its slice of the deferred refill can queue behind it
+                // on the default stream - the decode keeps issuing while the copies ride round by round.
+                if (refill_pending && refill_async_mode == 3 && !refill_advance()) return 1;
                 static const int ram_adapt_n = [] {
                     const char* e = strata::env_get("RAM_ADAPT");
                     return e != nullptr ? std::max(0, (int) std::strtol(e, nullptr, 10)) : 0;
