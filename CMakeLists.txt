@@ -149,6 +149,9 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt AND EXISTS ${CMAKE_CU
   set(_strata_tests_default ON)
 endif()
 option(STRATA_BUILD_TESTS "Build the test suite" ${_strata_tests_default})
+# The published source leaves tests/ out, so an image that wants the native-expert parity harness (RIE's lane-parity
+# runs against a real shard on the node) builds just that one binary without the suite.
+option(STRATA_PARITY_TOOL "Build native_expert_parity (one native expert three ways) without the test suite" OFF)
 option(STRATA_WERROR "Treat compiler warnings as errors" OFF)
 # The deb and rpm packages (cmake/packaging.cmake; tools/package/build.sh builds them in a clean container)
 option(STRATA_PACKAGE "install rules and CPack for the deb and rpm packages" OFF)
@@ -2351,11 +2354,13 @@ if(STRATA_NATIVE_EXPERTS)
     add_test(NAME pool_tasks_test COMMAND pool_tasks_test)
     set_tests_properties(pool_tasks_test PROPERTIES TIMEOUT 180)
   endif()
-  if(STRATA_ENABLE_XE AND STRATA_BUILD_TESTS)
+  if(STRATA_ENABLE_XE AND (STRATA_BUILD_TESTS OR STRATA_PARITY_TOOL))
     # one native expert three ways on real GGUF rows (float reference, CPU, GPU): needs shard 1, not in CTest
     add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)
     target_include_directories(native_expert_parity PRIVATE third_party/main/ggml)
     target_link_libraries(native_expert_parity PRIVATE strata_kernels strata_kernels_cpu strata_artifact)
+  endif()
+  if(STRATA_ENABLE_XE AND STRATA_BUILD_TESTS)
     # the latent MoE layer (Edge0's D -> A -> U -> combine) on the engine's kernels at both published widths and
     # both D/U formats, against latent_ref.hpp's references (no GPU: skipped; the references alone: latent_ref_test)
     add_executable(latent_parity src/kernels/latent_parity.cpp)

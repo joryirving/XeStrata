@@ -107,7 +107,7 @@ jobs:
             -DCMAKE_CXX_COMPILER="$LLVM_DIR/bin/clang++" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DSTRATA_LICENSE=free -DSTRATA_ENABLE_XE=ON -DSTRATA_NATIVE_EXPERTS=ON \
-            -DSTRATA_BUILD_TESTS=OFF -DSTRATA_PORTABLE=ON \
+            -DSTRATA_BUILD_TESTS=OFF -DSTRATA_PARITY_TOOL=ON -DSTRATA_PORTABLE=ON \
             -DSTRATA_BLOSC2_INCLUDE=FALSE -DSTRATA_BLOSC2_LIB=FALSE \
             -DSTRATA_HIP_ARCHS= -DSTRATA_CUDA_ARCHS= \
             -DSTRATA_GGML_DIR="$PWD/third_party/main/llama.cpp" \
@@ -129,6 +129,10 @@ jobs:
             --out build/engine/package/NOTICES.json
           DESTDIR="$PWD/stage" cmake --install build/engine --strip
           test -x stage/usr/lib/xestrata/engine/xestrata-engine
+          # the lane-parity harness rides the image so it can run against the shard on the node (E1' lane work)
+          mkdir -p stage/usr/lib/xestrata/tools
+          cp build/engine/native_expert_parity stage/usr/lib/xestrata/tools/
+          test -x stage/usr/lib/xestrata/tools/native_expert_parity
           du -sh stage
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
