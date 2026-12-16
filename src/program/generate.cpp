@@ -11985,7 +11985,7 @@ int main(int argc, char** argv) {
                 const strata::core::OnDevice on(0);
                 std::string e;
                 bool ok = fill_slots_staged(xcache, items, srcp, fill_ref, e, nullptr, refill_stream);
-                if (ok && !strata::gpu::event_record(refill_ev, refill_stream))
+                if (ok && refill_ev != nullptr && !strata::gpu::event_record(refill_ev, refill_stream))
                     ok = false, e = "refill: the copy stream's event failed: " + std::string(strata::gpu::last_error());
                 std::lock_guard<std::mutex> lk(refill_mtx);
                 refill_worker_failed = !ok;
@@ -11995,16 +11995,20 @@ int main(int argc, char** argv) {
             };
             // the residency upload once the worker's copies have landed; false = still in flight.  On a failed
             // copy pass it retries the whole batch synchronously (the same bytes, the same slots) and only then
-            // gives the slots back to the table.
+            // gives the slots back to the table.  Mode 2 needs no event at all: its copies sit on the SAME default
+            // stream as res_upload's, so once the worker has queued them all (its done flag), the table upload
+            // that follows is stream-ordered after every byte - the queue itself is the synchronisation.
             auto refill_poll = [&]() -> bool {
                 // never join while holding refill_mtx: the worker takes it at its exit (join-inside-lock deadlocks)
                 bool ev_done = false;
                 {
                     std::lock_guard<std::mutex> lk(refill_mtx);
                     if (!refill_pending) return true;
-                    ev_done = refill_worker_failed;   // a failed worker is Done by its flag alone: the retry lands
-                }                                    // the bytes; its event may never have been recorded
-                if (!ev_done && strata::gpu::event_status(refill_ev) != strata::gpu::Status::Done) return false;
+                    ev_done = refill_worker_failed || refill_worker_done ||
+                              (refill_async_mode == 1 &&
+                               strata::gpu::event_status(refill_ev) == strata::gpu::Status::Done);
+                }
+                if (!ev_done) return false;
                 if (refill_worker.joinable()) refill_worker.join();
                 bool failed = false;
                 {
@@ -12040,7 +12044,7 @@ int main(int argc, char** argv) {
                     if (!refill_pending) return true;
                     refill_cv.wait(lk, [&] { return refill_worker_done; });
                 }
-                if (!strata::gpu::event_sync(refill_ev)) {
+                if (refill_ev != nullptr && !strata::gpu::event_sync(refill_ev)) {
                     refill_werr = "refill flush: the copy stream failed: " + std::string(strata::gpu::last_error());
                     std::printf("ERR refilling a lent slot failed: %s\n", refill_werr.c_str());
                     return false;
@@ -15521,7 +15525,7 @@ int main(int argc, char** argv) {
                     // mode 1 only: mode 2 keeps the null (default) stream, the copy-engine lane being what faulted
                     if (refill_async_mode == 1 && refill_stream == nullptr)
                         refill_stream = strata::gpu::stream_create_copy();
-                    if (refill_ev == nullptr &&
+                    if (refill_async_mode == 1 && refill_ev == nullptr &&
                         (refill_stream == nullptr || !strata::gpu::event_create(&refill_ev))) {
                         refill_async_dead = true;   // said once; the refills go on the blocking way
                         std::fprintf(stderr, "xestrata serve: deferred slot refill unavailable (%s), refilling inline\n",
