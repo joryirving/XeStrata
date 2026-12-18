@@ -9,7 +9,13 @@ on:
     branches: [rie]
     # ops-only commits (ConfigMap scripts, window tooling) must not burn a full
     # engine rebuild: the live lane consumes them via ConfigMap + env levers.
-    paths-ignore: ['ops/**', 'docs/**', '*.md']
+    paths-ignore:
+      - 'ops/**'
+      - 'docs/**'
+      - '*.md'
+      - '.github/workflows/layla-image.yml'
+      - 'container/Layla.Containerfile'
+      - 'container/serve-layla.py'
   workflow_dispatch:
     inputs:
       rebuild_all:
