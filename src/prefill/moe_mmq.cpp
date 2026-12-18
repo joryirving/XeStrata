@@ -463,8 +463,11 @@ static int64_t time_direct_rows(const kernels::cpu::NativeFmt& f, size_t blob, i
             std::snprintf(buf, sizeof buf, "%s%lld: %.1f/%.1f", said.empty() ? "" : ", ", (long long) r,
                           us_dq / (double) n, us_direct / (double) n);
             said += buf;
-            if (us_direct >= us_dq) break;
-            most = r;
+            // the first draft of this sweep stopped at the first row where the straight product lost, which made it
+            // blind to a win at larger rows: the point nearest 16 rows is launch-overhead bound (both ways land
+            // within ~1 %), while the round trip the straight product saves grows with the rows.  The whole grid is
+            // timed now and the largest winning row is taken (a middle band that loses only pays a little back).
+            if (us_direct < us_dq) most = std::max(most, r);
         }
         std::fprintf(stderr, "xestrata: the experts' FP16 products straight from their blocks up to %lld rows an "
                              "expert (us an expert dequantized/straight at rows %s)\n", (long long) most, said.c_str());
