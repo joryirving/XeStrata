@@ -44,6 +44,10 @@ def main() -> None:
 
     work = Path("/work")
     work.mkdir(parents=True, exist_ok=True)
+    # The learned expert profile survives the pod when /root/.cache is a persistent volume
+    # (home-ops keeps that choice); serve only loads it back when the model shape matches.
+    profile_dir = Path("/root/.cache/xestrata")
+    profile_dir.mkdir(parents=True, exist_ok=True)
     pack, draft = prepare(args.model.absolute(), args.ple.absolute(), args.mtp.absolute(), work)
     config = work / "engine.json"
     config.write_text(json.dumps({
@@ -54,6 +58,7 @@ def main() -> None:
             "--expert-cache", str(args.expert_cache), "--prefill", "auto", "--spec", "auto", "--spec-min-p", "0.5",
             "--mtp", str(draft), "--draft", "mtp", "--kv", "int8", "--max-context", str(args.context),
         ],
+        "expert_profile_save": str(profile_dir / "expert-profile-qwen4-35b-layla.bin"),
         "cwd": str(work),
         "log": str(work / "engine.log"),
         "tokenizer": str(pack / "tokenizer"),
