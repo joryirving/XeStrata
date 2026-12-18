@@ -2485,7 +2485,22 @@ void setup_adapt_fetch(strata::core::ExpertDispatch& d, std::vector<int32_t>& ho
                     d.remote_count == 0 && !strata::kernels::cpu::expert_layout().mixed();
     const int mode = want >= 0 ? (ok ? want : 0)
                                : (ok && cache_slots > 0 && total_experts > 0 && cache_slots * 100 < total_experts * 70 ? 2 : 0);
-    if (mode <= 0) return;
+    if (mode <= 0) {
+        // an auto ask (unset) that wanted 2 but met a failing precondition is invisible otherwise: name the first
+        // failure so a deployment can tell "off by policy" from "wanted on, blocked"
+        if (want < 0 && cache_slots > 0 && total_experts > 0 && cache_slots * 100 < total_experts * 70)
+            std::fprintf(stderr, "%s: XESTRATA_ADAPT_FETCH auto is off, the first failed condition is: %s\n", who,
+                         !can_fetch ? "the serve config excludes it (multi-gpu, pipeline, async tier, batch, or complement)"
+                         : sink == nullptr ? "no plan sink"
+                         : sink->dst2 == nullptr ? "the plan has no direct-admit destination"
+                         : sink->pcie_mode != 2 ? "the PCIe lane is not in zero-copy mode"
+                         : d.src == nullptr || !d.src->pcie_layer(0) ? "the expert source has no PCIe layer"
+                         : d.pcie_num <= 0 ? "the PCIe share is 0"
+                         : d.remote_count != 0 ? "remote experts are in play"
+                         : strata::kernels::cpu::expert_layout().mixed() ? "the pack's expert layout is mixed"
+                         : "unknown");
+        return;
+    }
     d.fetch_admit = mode;
     d.fetch_admit_cap = d.pcie_num >= 128 ? 4 : 2;
     d.res_mut = host_res.data();
