@@ -19,9 +19,33 @@ spec:
   securityContext:
     privileged: true
   runtime: generic
+  # production pin: rie@2282f85d3 (straight expert-lane fix; bake-off picks 256 rows, was 0).
   # retag rie-latest to a digest before applying; :latest + IfNotPresent is a footgun
-  image: ghcr.io/joryirving/xestrata-rie:rie-latest
+  image: ghcr.io/joryirving/xestrata-rie@sha256:5a3fe07cdefe9c22f3b4dc4c9c79f52545f7b8e34e1742adab6d73687e6bb8ca
   imagePullPolicy: IfNotPresent
+  # production env: no diagnostic instrumentation. XESTRATA_SERVE_TIMING stays - its per-request
+  # "read in X ms (Y tok/s)" line is the delivered-throughput ground truth we monitor H8 bands
+  # with. Dropped: XESTRATA_DECODE_TIMING / XESTRATA_SESSION_ZERO_DEBUG (log-only), and
+  # RIE_RESET_PROFILE (it wiped the persisted bake-off profile every boot; we want it kept).
+  env:
+    - name: RIE_EXPERT_CACHE
+      value: "6144"
+    - name: RIE_MAXCTX
+      value: "262144"
+    - name: RIE_SLOTS
+      value: "1"
+    - name: RIE_DRAFT
+      value: mtp
+    - name: RIE_DFLASH_PACK
+      value: /data/rie/packs/qwen4-35b-a3b-dflash2.q4_0.pack
+    - name: RIE_DRAFT_TAP
+      value: block-input
+    - name: RIE_DRAFT_FALLBACK
+      value: none
+    - name: XESTRATA_SERVE_TIMING
+      value: "1"
+    - name: XESTRATA_REFILL_ASYNC
+      value: "3"
   modelRef: qwen4-35b-rie
   modelCache:
     claimName: llmkube-layla-cache

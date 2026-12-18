@@ -25,7 +25,7 @@ kubectl -n llm create configmap rie-init --from-file=init.sh=ops/rie/init.sh \
 python3 - "$DIGEST" <<'EOF' > /tmp/qwen4-35b-rie-isvc.yaml
 import sys, re
 text = open('ops/rie/isvc.yaml').read()
-text = re.sub(r'(image: ghcr\.io/joryirving/xestrata-rie):[^\n]+',
+text = re.sub(r'(image: ghcr\.io/joryirving/xestrata-rie)(:[^\n]+|@[^\n]+)',
               rf'\1@{sys.argv[1]}', text)
 sys.stdout.write(text)
 EOF
