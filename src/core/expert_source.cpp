@@ -6026,7 +6026,7 @@ bool arena_host_usm_faster() {
     static const bool picked = [] {
         // the probe holds 64 expert blobs, so the chase leaves the TLB's reach even when the blobs are small
         const uint64_t blob = std::max<uint64_t>(strata::kernels::cpu::expert_layout().max_blob, 1ull << 16);
-        const uint64_t probe = std::min(std::max(blob * 64, 16ull << 20), 256ull << 20);
+        const uint64_t probe = std::min(std::max(blob * 64, (uint64_t) 16 << 20), (uint64_t) 256 << 20);
         const bool scattered = blob <= probe / 8;   // else eight blobs would overlap in the device ring: continuous only
         const uint64_t n = std::max<uint64_t>(probe / blob, 8);
         const std::vector<uint64_t> bounds{0, probe};
