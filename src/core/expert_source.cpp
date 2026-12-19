@@ -6013,15 +6013,16 @@ bool ArenaExpertSource::registered_on(int device) const {
 
 namespace {
 // XESTRATA_ARENA_HOST_USM=auto: a probe arena built both ways, measured the way the prompt path streams experts -
-// expert-blob-sized copies chasing each other over the arena - not one continuous copy.  A continuous copy cannot
-// tell the backings apart (the copy engine reads both at its full speed while the buffer sits inside the GPU's TLB
-// reach), while the arena is only ever read as blobs scattered over tens of GiB, where the backing's page tables
-// decide the rate: on the Arc B390 the two backings tied on a continuous 16 MiB copy (within 2 %) yet streamed at a
-// 2x difference (production refills: 0.09 vs 0.17 ms per expert slot on the two backings, boots logged
-// 2026-12-18/19).  Host USM is taken only when its scattered copies are 2% faster (a tie keeps the mapping: the OS
-// can take a mapping's pages back, host USM's not).  Host USM is the form GPU kernels read on a runtime whose
-// registration is for copies only (Level Zero's), but a mapping picked here is not a dead end: when the measured
-// split starts wanting experts read straight over PCIe, the arena moves into USM then too (make_kernel_readable).
+// expert-blob-sized copies chasing each other over the arena - not one continuous copy.  A continuous copy is
+// structurally blind here: it saturates the copy engine at L2/TLB reach, where the backings tie within 2 % on this
+// class of device (Arc B390, measured every boot 2026-12-18/19), so the 2 % rule would decide by noise.  Whether
+// the scattered shape separates the backings on any device is not established - on ours it ties too, once the
+// host's memory-path state (which dominates refill rates across boots, 0.09-0.17 ms per expert slot) is held
+// constant.  The chase is kept because it is the shape the arena serves, it exposes both numbers at startup, and
+// it errs the same safe way: host USM is taken only when its scattered copies are 2% faster (a tie keeps the
+// mapping: the OS can take a mapping's pages back, host USM's not - issue #10).  A mapping picked here is not a
+// dead end: when the measured split starts wanting experts read straight over PCIe, the arena moves into USM
+// then too (make_kernel_readable).
 bool arena_host_usm_faster() {
     static const bool picked = [] {
         // the probe holds 64 expert blobs, so the chase leaves the TLB's reach even when the blobs are small
