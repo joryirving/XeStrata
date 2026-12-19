@@ -11,6 +11,7 @@
 #include "strata/platform/replace.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -46,6 +47,19 @@ constexpr int kFormatVersion = 1;
 constexpr std::string_view kHeader = "XESTRATA-TUNE-CACHE 1\nENV ";
 constexpr size_t kMaxLine = 4096, kMaxFile = 4 << 20;
 using Entries = std::map<std::string, std::string, std::less<>>;
+
+// forms this process took from stored entries; see TuneCache::stored_forms_used()
+std::atomic<uint64_t> g_stored_forms_used{0};
+// forms this process timed and stored for the next one; see TuneCache::stored_forms_used()
+std::atomic<uint64_t> g_fresh_forms_timed{0};
+
+uint64_t TuneCache::stored_forms_used() {
+    return g_stored_forms_used.load(std::memory_order_relaxed);
+}
+
+uint64_t TuneCache::fresh_forms_timed() {
+    return g_fresh_forms_timed.load(std::memory_order_relaxed);
+}
 
 uint64_t fnv(std::string_view bytes) {
     uint64_t h = 14695981039346656037ull;
@@ -562,7 +576,10 @@ std::optional<std::string> TuneCache::get(std::string_view domain, std::string_v
         const auto name = std::string(domain) + " " + std::string(key);
         std::lock_guard<std::mutex> guard(store_->mu);
         if (const auto it = store_->dirty.find(name); it != store_->dirty.end()) return it->second;
-        if (const auto it = store_->loaded.find(name); it != store_->loaded.end()) return it->second;
+        if (const auto it = store_->loaded.find(name); it != store_->loaded.end()) {
+            g_stored_forms_used.fetch_add(1, std::memory_order_relaxed);
+            return it->second;
+        }
     } catch (...) { warn_once(); }
     return {};
 }
@@ -572,6 +589,7 @@ void TuneCache::put(std::string_view domain, std::string_view key, std::string_v
         !token(domain) || !token(key) || !token(value)) return;
     try {
         std::lock_guard<std::mutex> guard(store_->mu);
+        g_fresh_forms_timed.fetch_add(1, std::memory_order_relaxed);
         store_->dirty.insert_or_assign(std::string(domain) + " " + std::string(key), std::string(value));
     } catch (...) { warn_once(); }
 }

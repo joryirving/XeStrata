@@ -25,6 +25,7 @@
 #include "strata/core/runtime.hpp"
 #include "strata/core/link_probe.hpp"
 #include "strata/core/split_predict.hpp"
+#include "strata/core/tune_cache.hpp"
 #include "strata/core/split_role.hpp"
 #include "strata/core/control_vector.hpp"
 #include "strata/core/stdin_lines.hpp"
@@ -8182,6 +8183,21 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (ts != nullptr) strata::gpu::stream_destroy(ts);
+    }
+    // whose choices this boot runs: a boot that measures nothing inherits every code path from whichever boot
+    // filled the tune cache, and a cache filled under a degraded memory state kept its distorted timings after
+    // the state was gone (seen in production: 27 % slower prompt processing across three boots, until the
+    // cache's directory was pointed at fresh storage)
+    if (const uint64_t inherited = strata::core::TuneCache::stored_forms_used(), fresh =
+                                           strata::core::TuneCache::fresh_forms_timed();
+        inherited || fresh) {
+        std::fprintf(stderr, "xestrata generate: the tune cache: %llu of the %llu form choices taken so far came"
+                             " from storage, %llu were timed now%s\n",
+                     (unsigned long long) inherited, (unsigned long long) (inherited + fresh),
+                     (unsigned long long) fresh,
+                     fresh == 0 ? " (this boot measures nothing of its own: XESTRATA_TUNE_CACHE=0 re-times, "
+                                  "XESTRATA_TUNE_CACHE_CLEAR=1 rewrites what is stored)"
+                                : "");
     }
     std::fprintf(stderr, "xestrata generate: session is up (engine %s)\n", STRATA_VERSION);
     auto run_head = [&](void* stream) -> bool {

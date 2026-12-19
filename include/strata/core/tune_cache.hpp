@@ -25,6 +25,15 @@ bool parse_tune_fields(std::string_view text, std::span<int64_t> values) noexcep
 // Entries are hints, not authority: callers must validate value ranges and current path support before use.
 class TuneCache {
 public:
+    // forms this process took from stored entries instead of timing them: the inheritance of a boot's choices
+    // across restarts was invisible in the log, so a cache filled under a degraded state (whose timings the
+    // state distorted) silently decided every later boot's code paths (incident report, production 2026-12-19).
+    // Printing the count makes whose choices a boot runs readable at a glance.
+    static uint64_t stored_forms_used();
+    // forms this process timed itself and stored for later ones: zero alongside a large stored_forms_used() is
+    // a boot that measures nothing — every choice is inherited from whichever boot filled the cache.
+    static uint64_t fresh_forms_timed();
+
     explicit TuneCache(sycl::queue& q, uint64_t gemm_scratch_cap_mib = 64, uint64_t cublaslt_ws_mib = 0) noexcept;
 
     std::optional<std::string> get(std::string_view domain, std::string_view key) const noexcept;
