@@ -6012,50 +6012,84 @@ bool ArenaExpertSource::registered_on(int device) const {
 }
 
 namespace {
-// XESTRATA_ARENA_HOST_USM=auto: a 16 MiB arena built both ways, copied to the device in turn; host USM is taken only
-// when its copies are 2% faster (a tie keeps the mapping: the OS can take a mapping's pages back, host USM's not).  Host USM is the form GPU kernels read on a runtime whose registration is for
-// copies only (Level Zero's), but its memory is the GPU driver's, which the OS cannot take back when RAM runs short
-// (issue #10), so it is not taken for a "may be needed".
+// XESTRATA_ARENA_HOST_USM=auto: a probe arena built both ways, measured the way the prompt path streams experts -
+// expert-blob-sized copies chasing each other over the arena - not one continuous copy.  A continuous copy cannot
+// tell the backings apart (the copy engine reads both at its full speed while the buffer sits inside the GPU's TLB
+// reach), while the arena is only ever read as blobs scattered over tens of GiB, where the backing's page tables
+// decide the rate: on the Arc B390 the two backings tied on a continuous 16 MiB copy (within 2 %) yet streamed at a
+// 2x difference (production refills: 0.09 vs 0.17 ms per expert slot on the two backings, boots logged
+// 2026-12-18/19).  Host USM is taken only when its scattered copies are 2% faster (a tie keeps the mapping: the OS
+// can take a mapping's pages back, host USM's not).  Host USM is the form GPU kernels read on a runtime whose
+// registration is for copies only (Level Zero's), but a mapping picked here is not a dead end: when the measured
+// split starts wanting experts read straight over PCIe, the arena moves into USM then too (make_kernel_readable).
 bool arena_host_usm_faster() {
     static const bool picked = [] {
-        constexpr uint64_t kProbe = 16ull << 20;
-        const std::vector<uint64_t> bounds{0, kProbe};
+        // the probe holds 64 expert blobs, so the chase leaves the TLB's reach even when the blobs are small
+        const uint64_t blob = std::max<uint64_t>(strata::kernels::cpu::expert_layout().max_blob, 1ull << 16);
+        const uint64_t probe = std::min(std::max(blob * 64, 16ull << 20), 256ull << 20);
+        const bool scattered = blob <= probe / 8;   // else eight blobs would overlap in the device ring: continuous only
+        const uint64_t n = std::max<uint64_t>(probe / blob, 8);
+        const std::vector<uint64_t> bounds{0, probe};
         std::unique_ptr<PinnedArena> mapped, host;
         try {
-            mapped = std::make_unique<PinnedArena>(kProbe, bounds, (uint64_t) 0, false);
-            host = std::make_unique<PinnedArena>(kProbe, bounds, (uint64_t) 0, true);
+            mapped = std::make_unique<PinnedArena>(probe, bounds, (uint64_t) 0, false);
+            host = std::make_unique<PinnedArena>(probe, bounds, (uint64_t) 0, true);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "xestrata: the expert arena: the host USM timing: %s: the registered mapping\n", e.what());
             return false;
         }
         void* dst = nullptr;
-        if (!strata::gpu::alloc_device(&dst, (size_t) kProbe)) {
-            std::fprintf(stderr, "xestrata: the expert arena: the host USM timing: no device memory for 16 MiB\n");
+        if (!strata::gpu::alloc_device(&dst, (size_t) probe)) {
+            std::fprintf(stderr, "xestrata: the expert arena: the host USM timing: no device memory for %llu MiB\n",
+                         (unsigned long long) (probe >> 20));
             return false;
         }
-        auto one = [dst](PinnedArena& a) {
+        // one fixed order, so both backings chase the same blobs over the same device ring
+        std::vector<uint64_t> order(n);
+        for (uint64_t i = 0; i < n; ++i) order[i] = i;
+        uint64_t x = 0x9e3779b97f4a7c15ull;
+        for (uint64_t i = n - 1; i > 0; --i) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            std::swap(order[i], order[x % (i + 1)]);
+        }
+        auto one = [&](PinnedArena& a, bool chase) {
+            std::memset(a.at(0), 1, (size_t) probe);   // fault every page in: an untouched mapping reads the zero page
             double best = 1e30;
-            for (int i = 0; i < 5; ++i) {
+            for (int pass = 0; pass < 3; ++pass) {
                 const auto t0 = std::chrono::steady_clock::now();
-                const bool ok = strata::gpu::copy_async(dst, a.at(0), (size_t) kProbe, nullptr) &&
-                                strata::gpu::stream_sync(nullptr);
+                bool ok = true;
+                for (uint64_t j = 0; j < (chase ? n : (uint64_t) 1) && ok; ++j) {
+                    const uint64_t src = chase ? order[j] * blob : 0;
+                    const uint64_t sz = chase ? blob : probe;
+                    ok = strata::gpu::copy_async((char*) dst + (chase ? (j % 8) * (probe / 8) : 0), a.at(src),
+                                                 (size_t) sz, nullptr);
+                }
+                ok = ok && strata::gpu::stream_sync(nullptr);
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 if (!ok) return -1.0;
                 best = std::min(best, ms);
             }
             return best;
         };
-        const double m = one(*mapped), h = one(*host);
+        const double mc = one(*mapped, false), hc = one(*host, false);
+        const double m = scattered ? one(*mapped, true) : mc, h = scattered ? one(*host, true) : hc;
         strata::gpu::free(dst);
-        if (m < 0 || h < 0) {
+        if (m < 0 || h < 0 || mc < 0 || hc < 0) {
             std::fprintf(stderr, "xestrata: the expert arena: the host USM timing failed (%s): the registered mapping\n",
                          strata::gpu::last_error());
             return false;
         }
         const bool on = h < m * 0.98;   // a tie keeps the mapping: the OS can take its pages back, host USM's not
-        std::fprintf(stderr, "xestrata: the expert arena, 16 MiB to the device: the registered mapping %.2f ms, host USM "
-                             "%.2f ms: %s (XESTRATA_ARENA_HOST_USM=0/1 picks one)\n", m, h,
-                     on ? "host USM" : "the registered mapping");
+        if (scattered)
+            std::fprintf(stderr, "xestrata: the expert arena, %llu expert blobs chased over %llu MiB to the device: the "
+                                 "registered mapping %.1f ms, host USM %.1f ms (one continuous copy: %.1f / %.1f): %s "
+                                 "(XESTRATA_ARENA_HOST_USM=0/1 picks one)\n",
+                         (unsigned long long) n, (unsigned long long) (probe >> 20), m, h, mc, hc,
+                         on ? "host USM" : "the registered mapping");
+        else
+            std::fprintf(stderr, "xestrata: the expert arena, %llu MiB to the device: the registered mapping %.2f ms, "
+                                 "host USM %.2f ms: %s (XESTRATA_ARENA_HOST_USM=0/1 picks one)\n",
+                         (unsigned long long) (probe >> 20), m, h, on ? "host USM" : "the registered mapping");
         return on;
     }();
     return picked;
