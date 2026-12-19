@@ -48,18 +48,9 @@ constexpr std::string_view kHeader = "XESTRATA-TUNE-CACHE 1\nENV ";
 constexpr size_t kMaxLine = 4096, kMaxFile = 4 << 20;
 using Entries = std::map<std::string, std::string, std::less<>>;
 
-// forms this process took from stored entries; see TuneCache::stored_forms_used()
+// forms this process took from stored entries / timed itself; see TuneCache::stored_forms_used()
 std::atomic<uint64_t> g_stored_forms_used{0};
-// forms this process timed and stored for the next one; see TuneCache::stored_forms_used()
 std::atomic<uint64_t> g_fresh_forms_timed{0};
-
-uint64_t TuneCache::stored_forms_used() {
-    return g_stored_forms_used.load(std::memory_order_relaxed);
-}
-
-uint64_t TuneCache::fresh_forms_timed() {
-    return g_fresh_forms_timed.load(std::memory_order_relaxed);
-}
 
 uint64_t fnv(std::string_view bytes) {
     uint64_t h = 14695981039346656037ull;
@@ -568,6 +559,14 @@ TuneCache::TuneCache(sycl::queue& q, uint64_t scratch_mib, uint64_t ws_mib) noex
         stores.emplace(key, store);
         store_ = std::move(store);
     } catch (...) { warn_once(); }
+}
+
+uint64_t TuneCache::stored_forms_used() {
+    return g_stored_forms_used.load(std::memory_order_relaxed);
+}
+
+uint64_t TuneCache::fresh_forms_timed() {
+    return g_fresh_forms_timed.load(std::memory_order_relaxed);
 }
 
 std::optional<std::string> TuneCache::get(std::string_view domain, std::string_view key) const noexcept {
