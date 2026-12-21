@@ -6291,6 +6291,15 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     (void) strata::core::release_all_reclaimable_mappings();
     (void) strata::platform::prepare_ram_for_pin(want + (2ull << 30));
     PinnedArena* a = nullptr;
+    // XESTRATA_ARENA_REGISTER_AFTER_FILL (born-slow resilience): fill this anonymous arena before the GPU can see
+    // it, so the load's minutes of page faults never happen inside a registered range whose every page move makes
+    // the driver map the whole arena again (#42). Registered below, once the fill ended, and held right after.
+    const bool defer_register = shared_arena_file.empty() && strata::env_get("ARENA_REGISTER_AFTER_FILL") != nullptr;
+    struct DeferScope {
+        const bool on;
+        explicit DeferScope(bool o) : on(o) { if (on) PinnedArena::arena_registration_deferred(true); }
+        ~DeferScope() { if (on) PinnedArena::arena_registration_deferred(false); }
+    } defer_scope(defer_register);
     try {
         a = shared_arena_file.empty()
             ? new PinnedArena(want + (uint64_t) blob, bounds, (uint64_t) blob, host_usm, cuts)
@@ -6371,6 +6380,12 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         if (!ok) std::remove(tmp.c_str());
         std::fprintf(stderr, "xestrata generate: XESTRATA_ARENA_MMAP: %s %s (the next start maps it)\n",
                      ok ? "wrote" : "could NOT write", path.c_str());
+    }
+    if (a->registration_pending()) {   // XESTRATA_ARENA_REGISTER_AFTER_FILL: the fill ended, the pages are stable
+        std::string reg_err;
+        if (!a->register_deferred(reg_err))
+            std::fprintf(stderr, "xestrata generate: the arena's deferred registration failed (%s): its experts' "
+                                 "copies stay unregistered, correct but slower\n", reg_err.c_str());
     }
     a->hold_in_place();   // filled: locking or pinning it now does not zero it before the load (#42)
     arena_ = a;

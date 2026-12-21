@@ -138,6 +138,19 @@ struct PinnedArena {
     /// pieces (`target_bytes` desired, 0 = all registered pieces) on single-mapping arenas. Unregistered pieces remain
     /// valid and readable (copied pageable, slightly slower). Returns bytes unregistered.
     uint64_t unpin_tail(uint64_t target_bytes, std::string& out_note);
+
+    /// Resilience against a degraded host memory path (XESTRATA_ARENA_REGISTER_AFTER_FILL=1): the load faults the
+    /// arena's pages over minutes, and while a mapping is registered, every migration of a page makes the driver map
+    /// the whole registration again for the GPU (#42). Pages faulted while the machine reclaims - exactly a start
+    /// behind a draining engine - are then the ones registration freezes, and such an engine can only copy slow.
+    /// The scope that builds an arena it will itself fill asks for this, and registers once the fill ended: pages
+    /// stable, one clean mapping, `hold_in_place` right after.
+    static void arena_registration_deferred(bool on);
+    /// True between a deferred construction and its register_deferred (or when nothing was ever deferred: false).
+    bool registration_pending() const { return pending_bytes_ != 0; }
+    /// Makes the deferred registration; true when the arena is registered for copies after the call (its
+    /// `registered_bytes` says how much). False and `err`: the device refused - copies stay correct, pageable, slower.
+    bool register_deferred(std::string& err);
     bool valid() const { return base != nullptr; }
     uint8_t* data() const { return (uint8_t*) base; }   // one mapping only: null for host USM blocks
     /// The byte at arena offset `off` (one mapping, or the host USM block of the layer that holds it).
@@ -168,6 +181,9 @@ private:
     size_t map_bytes_ = 0;
     std::vector<void*> reg_;       // the starts of the mapping's registrations for device copies
     std::vector<std::pair<void*, size_t>> pieces_;   // what is registered (or host USM) on the first device
+    // a mapping built with arena_registration_deferred: its bytes and registration cuts, waiting for the fill's end
+    uint64_t pending_bytes_ = 0;
+    std::vector<uint64_t> pending_cuts_;
     std::vector<std::pair<int, std::vector<void*>>> other_reg_;   // register_on: a device, its registrations
     // the GPU whose runtime made the arena: its registrations, its host USM and their release are that runtime's,
     // whichever GPU is current when a later stage calls in (to_host_usm, the destructor)

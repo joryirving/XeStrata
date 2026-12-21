@@ -65,6 +65,8 @@ std::mutex g_copy_devices_mu;
 std::vector<int> g_copy_devices;
 std::mutex g_pin_alloc_mu;               // process-wide atomic guard for WDDM non-local pinned allocations
 std::atomic<uint64_t> g_registered{0};   // process-wide known pinned/mapped bytes (arenas + guarded host USM)
+std::atomic<bool> g_defer_arena_reg{false};  // arena_registration_deferred: the next single-mapping arena registers
+                                             // after its fill, not before (one-shot: the constructor consumes it)
 
 std::vector<int> copy_devices_snapshot() {
     std::lock_guard<std::mutex> lock(g_copy_devices_mu);
@@ -225,6 +227,10 @@ void arena_copy_devices(const std::vector<int>& devices) {
     g_copy_devices = devices;
 }
 
+void PinnedArena::arena_registration_deferred(bool on) {
+    g_defer_arena_reg.store(on, std::memory_order_seq_cst);
+}
+
 uint64_t nonlocal_pin_room(uint64_t budget, uint64_t in_use, uint64_t known_mapped,
                            int n_gpus, bool is_split) noexcept {
     if (budget == 0) return UINT64_MAX;
@@ -357,8 +363,14 @@ PinnedArena::PinnedArena(uint64_t bytes, uint64_t slice, const std::vector<uint6
     const bool huge = thp_skip.empty() && madvise(base, (size_t) bytes, MADV_HUGEPAGE) == 0;
 #endif
     // Registered before the loader touches a page: the B70 run showed later writes reach the device intact.
+    // Unless the scope building this arena asked for the fill first (arena_registration_deferred): the load's page
+    // faults then run outside a GPU-visible range, and register_deferred maps the finished arena in one go.
     std::string capped;
-    try {
+    const bool defer_reg = g_defer_arena_reg.exchange(false, std::memory_order_seq_cst);
+    if (defer_reg) {
+        pending_bytes_ = bytes;
+        pending_cuts_ = cuts;
+    } else try {
         registered_bytes = register_pieces((uint8_t*) base, bytes, cuts, reg_, pieces_, arena_pin_cap(bytes, capped));
     } catch (const std::exception& e) {
         for (void* r : reg_) sycl::ext::oneapi::experimental::release_from_device_copy(r, Runtime::get().context());
@@ -370,11 +382,13 @@ PinnedArena::PinnedArena(uint64_t bytes, uint64_t slice, const std::vector<uint6
     backing = huge ? PageBacking::LargePages : PageBacking::NormalPages;
     registered_slices = 1;
     slice_starts = {0};
-    note = std::string("one mapping registered for device copies") +
+    note = std::string(defer_reg ? "one mapping whose registration waits for the fill's end"
+                                 : "one mapping registered for device copies") +
            (reg_.size() > 1 ? " in " + std::to_string(reg_.size()) + " pieces (the GPU's largest allocation)" : "") +
-           (registered_bytes < bytes ? ", its first " + gib_text(registered_bytes) + " of " + gib_text(bytes) +
-                                           " (" + capped + "; the rest is copied unregistered, slower)"
-                                     : "") +
+           (!defer_reg && registered_bytes < bytes
+                ? ", its first " + gib_text(registered_bytes) + " of " + gib_text(bytes) +
+                      " (" + capped + "; the rest is copied unregistered, slower)"
+                : "") +
            "; " +
 #if defined(_WIN32)
            "4 KB pages; no VirtualLock";
@@ -396,6 +410,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, ui
         std::swap(base, one.base); std::swap(map_, one.map_); std::swap(map_bytes_, one.map_bytes_);
         std::swap(reg_, one.reg_);
         std::swap(pieces_, one.pieces_);
+        std::swap(pending_bytes_, one.pending_bytes_); std::swap(pending_cuts_, one.pending_cuts_);
         backing = one.backing; note = one.note; registered_bytes = one.registered_bytes;
         registered_slices = one.registered_slices; slice_starts = one.slice_starts;
         return;
@@ -913,6 +928,7 @@ uint8_t* PinnedArena::at(uint64_t off) const {
 
 bool PinnedArena::register_on(int device, std::string& err) {
     std::lock_guard<std::mutex> guard(g_pin_alloc_mu);
+    if (pending_bytes_ != 0) { err = "that arena's registration waits for the fill's end (register_deferred)"; return false; }
     for (const auto& o : other_reg_)
         if (o.first == device) return true;
     {
@@ -1059,6 +1075,38 @@ void PinnedArena::hold_in_place(bool say) {
                 "; vm.compact_unevictable_allowed=0 with RLIMIT_MEMLOCK for it locks it in place, #42)";
     }
 #endif
+}
+
+bool PinnedArena::register_deferred(std::string& err) {
+    err.clear();
+    if (pending_bytes_ == 0) return true;   // the constructor registered it, or this arena is none of ours
+    if (base == nullptr) { err = "the arena's mapping is gone"; return false; }
+    const uint64_t want = pending_bytes_;
+    std::string capped;
+    try {
+        registered_bytes = register_pieces((uint8_t*) base, want, pending_cuts_, reg_, pieces_,
+                                           arena_pin_cap(want, capped));
+    } catch (const std::exception& e) {
+        for (void* r : reg_) sycl::ext::oneapi::experimental::release_from_device_copy(r, Runtime::get().context());
+        reg_.clear();
+        pieces_.clear();
+        err = e.what();
+        return false;
+    }
+    pending_bytes_ = 0;
+    // keep the note's tail (THP mode, mlock state): replace only the "waits for the fill" head it was built with
+    static const std::string waiting = "one mapping whose registration waits for the fill's end";
+    const std::string done = std::string("one mapping registered for device copies once the fill ended") +
+                             (reg_.size() > 1 ? " in " + std::to_string(reg_.size()) +
+                                                    " pieces (the GPU's largest allocation)"
+                                              : "") +
+                             (registered_bytes < want
+                                  ? ", its first " + gib_text(registered_bytes) + " of " + gib_text(want) + " (" +
+                                        capped + "; the rest is copied unregistered, slower)"
+                                  : "");
+    if (note.rfind(waiting, 0) == 0) note.replace(0, waiting.size(), done);
+    else note = done;
+    return true;
 }
 
 bool PinnedArena::release_hold() {
