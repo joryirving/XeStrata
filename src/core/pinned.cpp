@@ -1025,14 +1025,15 @@ int pin_with_io_uring(void* p, uint64_t bytes, std::string& why, int& setup_errn
 }  // namespace
 #endif
 
-void PinnedArena::hold_in_place(bool say) {
+void PinnedArena::hold_in_place(bool say, bool before_register) {
 #if defined(_WIN32)
     (void) say;
+    (void) before_register;
 #else
     if (map_ == nullptr || !layer_base.empty() || locked_bytes > 0 || pin_ring_ >= 0) return;
     // CUDA's and HIP's registrations pin the pages themselves; Level Zero's (an xe or i915 userptr) follows them instead
     auto level_zero = [](int d) { return Runtime::at(d).device().get_backend() == sycl::backend::ext_oneapi_level_zero; };
-    bool lz = !reg_.empty() && level_zero(owner_);
+    bool lz = (!reg_.empty() || (before_register && pending_bytes_ != 0)) && level_zero(owner_);
     for (const auto& o : other_reg_) lz = lz || level_zero(o.first);
     if (!lz) return;
     const int cua = compact_unevictable_allowed();
@@ -1082,18 +1083,25 @@ bool PinnedArena::register_deferred(std::string& err) {
     if (pending_bytes_ == 0) return true;   // the constructor registered it, or this arena is none of ours
     if (base == nullptr) { err = "the arena's mapping is gone"; return false; }
     const uint64_t want = pending_bytes_;
+    const std::string before_hold = note;
     std::string capped;
+    const uint64_t cap = arena_pin_cap(want, capped);
+    if (cap == want) hold_in_place(true, true);
     try {
-        registered_bytes = register_pieces((uint8_t*) base, want, pending_cuts_, reg_, pieces_,
-                                           arena_pin_cap(want, capped));
+        registered_bytes = register_pieces((uint8_t*) base, want, pending_cuts_, reg_, pieces_, cap);
     } catch (const std::exception& e) {
         for (void* r : reg_) sycl::ext::oneapi::experimental::release_from_device_copy(r, Runtime::get().context());
+        sub_registered(piece_bytes(pieces_));
         reg_.clear();
         pieces_.clear();
+        registered_bytes = 0;
+        release_hold();
+        note = before_hold;
         err = e.what();
         return false;
     }
     pending_bytes_ = 0;
+    pending_cuts_.clear();
     // keep the note's tail (THP mode, mlock state): replace only the "waits for the fill" head it was built with
     static const std::string waiting = "one mapping whose registration waits for the fill's end";
     const std::string done = std::string("one mapping registered for device copies once the fill ended") +
