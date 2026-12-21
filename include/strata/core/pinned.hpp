@@ -133,7 +133,7 @@ struct PinnedArena {
     /// GPU, and with the IOMMU translating that ran past the driver's limit and faulted the copy engine.  Locked in RAM
     /// where vm.compact_unevictable_allowed is 0, else (a private mapping) pinned with io_uring's fixed buffers; a
     /// shared mapping (memfd) is moved even when pinned.  Says which in `note` (when `say`); Linux only.
-    void hold_in_place(bool say = true);
+    void hold_in_place(bool say = true, bool before_register = false);
     /// Dynamic unpin under RAM pressure: drains GPU queues, releases hold_in_place(), and unregisters tail registration
     /// pieces (`target_bytes` desired, 0 = all registered pieces) on single-mapping arenas. Unregistered pieces remain
     /// valid and readable (copied pageable, slightly slower). Returns bytes unregistered.
