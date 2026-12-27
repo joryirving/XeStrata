@@ -379,6 +379,8 @@ PinnedArena::PinnedArena(uint64_t bytes, uint64_t slice, const std::vector<uint6
         unmap(false);
         throw DeviceError(std::string("registering the expert arena for device copies failed: ") + e.what());
     }
+    if (!defer_reg) { reg_bytes_ = bytes; reg_cuts_ = cuts; }   // what reregister makes again
+    thp_requested_ = huge;
     backing = huge ? PageBacking::LargePages : PageBacking::NormalPages;
     registered_slices = 1;
     slice_starts = {0};
@@ -411,6 +413,8 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, ui
         std::swap(reg_, one.reg_);
         std::swap(pieces_, one.pieces_);
         std::swap(pending_bytes_, one.pending_bytes_); std::swap(pending_cuts_, one.pending_cuts_);
+        std::swap(reg_bytes_, one.reg_bytes_); std::swap(reg_cuts_, one.reg_cuts_);
+        thp_requested_ = one.thp_requested_;
         backing = one.backing; note = one.note; registered_bytes = one.registered_bytes;
         registered_slices = one.registered_slices; slice_starts = one.slice_starts;
         return;
@@ -1033,7 +1037,7 @@ void PinnedArena::hold_in_place(bool say, bool before_register) {
     if (map_ == nullptr || !layer_base.empty() || locked_bytes > 0 || pin_ring_ >= 0) return;
     // CUDA's and HIP's registrations pin the pages themselves; Level Zero's (an xe or i915 userptr) follows them instead
     auto level_zero = [](int d) { return Runtime::at(d).device().get_backend() == sycl::backend::ext_oneapi_level_zero; };
-    bool lz = (!reg_.empty() || (before_register && pending_bytes_ != 0)) && level_zero(owner_);
+    bool lz = (!reg_.empty() || before_register) && level_zero(owner_);   // before_register: a registration follows
     for (const auto& o : other_reg_) lz = lz || level_zero(o.first);
     if (!lz) return;
     const int cua = compact_unevictable_allowed();
@@ -1100,6 +1104,7 @@ bool PinnedArena::register_deferred(std::string& err) {
         err = e.what();
         return false;
     }
+    reg_bytes_ = want; reg_cuts_ = pending_cuts_;   // what reregister makes again
     pending_bytes_ = 0;
     pending_cuts_.clear();
     // keep the note's tail (THP mode, mlock state): replace only the "waits for the fill" head it was built with
@@ -1114,6 +1119,69 @@ bool PinnedArena::register_deferred(std::string& err) {
                                   : "");
     if (note.rfind(waiting, 0) == 0) note.replace(0, waiting.size(), done);
     else note = done;
+    return true;
+}
+
+uint64_t PinnedArena::collapse_huge(std::string& note) {
+#if defined(_WIN32)
+    (void) note;
+    return 0;
+#else
+    note.clear();
+    if (map_ == nullptr || base == nullptr || !layer_base.empty() || shared()) {
+        note = "not a single anonymous mapping: left as it is";
+        return 0;
+    }
+    if (capacity < kHugePage) { note = "smaller than a huge page"; return 0; }
+    // every page is present: the mark lets MADV_COLLAPSE act under THP "madvise", and faults nothing in
+    if (madvise(base, (size_t) capacity, MADV_HUGEPAGE) != 0) {
+        note = std::string("MADV_HUGEPAGE refused: ") + std::strerror(errno);
+        return 0;
+    }
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
+    uint64_t done = 0;
+    int failed = 0, first_errno = 0;
+    for (uint64_t off = 0; off + kHugePage <= capacity; off += 1ull << 30) {
+        const uint64_t n = std::min<uint64_t>(1ull << 30, capacity - off) & ~(kHugePage - 1);
+        if (n == 0) break;
+        const long r = madvise((uint8_t*) base + off, (size_t) n, MADV_COLLAPSE);
+        if (r > 0) done += (uint64_t) r;
+        else if (r < 0) { if (first_errno == 0) first_errno = errno; ++failed; }
+    }
+    // a mapping that did not ask for huge pages gives the mark back, so khugepaged collapses nothing under the
+    // registration later (#42); the pages that are huge now stay huge
+    if (!thp_requested_) (void) madvise(base, (size_t) capacity, MADV_NOHUGEPAGE);
+    note = failed == 0 ? std::string()
+                       : std::to_string(failed) + " GiB piece(s) refused (" + std::strerror(first_errno) + ")";
+    return done;
+#endif
+}
+
+bool PinnedArena::reregister(std::string& err) {
+    err.clear();
+    if (base == nullptr || reg_bytes_ == 0) { err = "no registration to make again"; return false; }
+    if (!layer_base.empty()) { err = "host USM blocks are registered when they are made"; return false; }
+    if (!reg_.empty() || !pieces_.empty()) { err = "pieces are still registered: unpin_tail(0) takes them first"; return false; }
+    if (pending_bytes_ != 0) { err = "register_deferred comes first"; return false; }
+    hold_in_place(false, true);   // the pages first, still before the device maps them; the note already tells the hold
+    std::string capped;
+    try {
+        registered_bytes = register_pieces((uint8_t*) base, reg_bytes_, reg_cuts_, reg_, pieces_,
+                                           arena_pin_cap(reg_bytes_, capped));
+    } catch (const std::exception& e) {
+        for (void* r : reg_) sycl::ext::oneapi::experimental::release_from_device_copy(r, Runtime::get().context());
+        sub_registered(piece_bytes(pieces_));
+        reg_.clear();
+        pieces_.clear();
+        registered_bytes = 0;
+        release_hold();
+        err = e.what();
+        return false;
+    }
+    registered_slices = 1;
+    slice_starts = {0};
     return true;
 }
 

@@ -151,6 +151,19 @@ struct PinnedArena {
     /// Makes the deferred registration; true when the arena is registered for copies after the call (its
     /// `registered_bytes` says how much). False and `err`: the device refused - copies stay correct, pageable, slower.
     bool register_deferred(std::string& err);
+    /// Linux, after a registration was made and unpin_tail(0, ..) took it and the hold away: pins the mapping again
+    /// and registers every piece again, the pin first (the pages are still before the device maps them). What a
+    /// caller does once collapse_huge has moved the pages. False and `err` when there is no registration to make
+    /// again, pieces are still registered, or the device refuses (the copies then stay pageable: correct, slower).
+    bool reregister(std::string& err);
+    /// Linux, a single anonymous mapping: asks the kernel to put the mapping's 4 KiB pages into 2 MiB pages -
+    /// MADV_HUGEPAGE, then MADV_COLLAPSE a GiB at a time - which copies them into whatever contiguous blocks the
+    /// kernel can free or compact. A mapping filled on a crowded machine lands scattered, and every device copy
+    /// from it then pays a per-page overhead for as long as it lives (expert refills 0.17 against 0.10 ms a slot
+    /// across boots of one host). The kernel's count of the bytes it collapsed is returned; `note` says what
+    /// happened. A mapping that did not ask for huge pages is marked MADV_NOHUGEPAGE again afterwards, so nothing
+    /// collapses under its registration later (#42). Nothing on a file view, a shared or a host USM arena.
+    uint64_t collapse_huge(std::string& note);
     bool valid() const { return base != nullptr; }
     uint8_t* data() const { return (uint8_t*) base; }   // one mapping only: null for host USM blocks
     /// The byte at arena offset `off` (one mapping, or the host USM block of the layer that holds it).
@@ -184,6 +197,10 @@ private:
     // a mapping built with arena_registration_deferred: its bytes and registration cuts, waiting for the fill's end
     uint64_t pending_bytes_ = 0;
     std::vector<uint64_t> pending_cuts_;
+    // the registration last made on a single mapping (its bytes and cuts): what reregister makes again
+    uint64_t reg_bytes_ = 0;
+    std::vector<uint64_t> reg_cuts_;
+    bool thp_requested_ = false;   // the mapping asked for huge pages when it was made (collapse_huge keeps that)
     std::vector<std::pair<int, std::vector<void*>>> other_reg_;   // register_on: a device, its registrations
     // the GPU whose runtime made the arena: its registrations, its host USM and their release are that runtime's,
     // whichever GPU is current when a later stage calls in (to_host_usm, the destructor)

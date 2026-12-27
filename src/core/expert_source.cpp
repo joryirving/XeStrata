@@ -6012,6 +6012,72 @@ bool ArenaExpertSource::registered_on(int device) const {
 }
 
 namespace {
+// XESTRATA_ARENA_COLLAPSE: the filled arena's copies on the path the refills take - expert blobs chased from the
+// registered mapping into a device ring - timed, the mapping then moved into 2 MiB pages
+// (PinnedArena::collapse_huge: the kernel copies the pages into whatever contiguous blocks it can free), and timed
+// again. A mapping filled on a crowded machine lands scattered, and every copy from it then pays a per-page overhead
+// for as long as it lives (expert refills 0.17 against 0.10 ms a slot across boots of one host): this is what a start
+// can do about it without the host restarting. Ms a blob, best of three passes; -1 when it could not run.
+double arena_chase_ms_per_blob(const PinnedArena& a, uint64_t blob) {
+    if (blob == 0 || a.capacity < blob * 16) return -1.0;
+    constexpr uint64_t kRing = 8;
+    const uint64_t slots = a.capacity / blob;
+    const uint64_t n = std::min<uint64_t>(512, slots);
+    void* dst = nullptr;
+    if (!strata::gpu::alloc_device(&dst, (size_t) (kRing * blob))) return -1.0;
+    std::vector<uint64_t> order(n);
+    for (uint64_t i = 0; i < n; ++i) order[i] = (i * slots) / n;   // spread over the whole arena
+    uint64_t x = 0x9e3779b97f4a7c15ull;
+    for (uint64_t i = n - 1; i > 0; --i) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        std::swap(order[i], order[x % (i + 1)]);
+    }
+    double best = 1e30;
+    for (int pass = 0; pass < 3; ++pass) {
+        const auto t0 = std::chrono::steady_clock::now();
+        bool ok = true;
+        for (uint64_t j = 0; j < n && ok; ++j)
+            ok = strata::gpu::copy_async((char*) dst + (j % kRing) * blob, a.at(order[j] * blob), (size_t) blob, nullptr);
+        ok = ok && strata::gpu::stream_sync(nullptr);
+        if (!ok) { best = -1.0; break; }
+        best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+    strata::gpu::free(dst);
+    return best < 1e29 ? best / (double) n : -1.0;
+}
+
+void collapse_arena_in_place(PinnedArena& a, uint64_t blob) {
+    const double before = arena_chase_ms_per_blob(a, blob);
+    std::string unpin_note;
+    if (a.unpin_tail(0, unpin_note) == 0) {   // the hold and every piece: the pages may move again
+        std::fprintf(stderr, "xestrata: the expert arena: not collapsed: %s\n", unpin_note.c_str());
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string how;
+    const uint64_t collapsed = a.collapse_huge(how);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::string re_err;
+    const bool again = a.reregister(re_err);
+    const double after = again ? arena_chase_ms_per_blob(a, blob) : -1.0;
+    char num[160];
+    std::snprintf(num, sizeof num, "%.0f of %.0f MiB in %.1f s", (double) (collapsed >> 20),
+                  (double) (a.capacity >> 20), s);
+    std::string sum = std::string("collapsed into 2 MiB pages after the fill: ") + num +
+                      (how.empty() ? std::string() : " (" + how + ")");
+    if (before > 0.0 && after > 0.0) {
+        std::snprintf(num, sizeof num, " (%.3f -> %.3f ms an expert blob to the device)", before, after);
+        sum += num;
+    }
+    a.note += "; " + sum;
+    std::fprintf(stderr, "xestrata: the expert arena: %s\n", sum.c_str());
+    if (!again)
+        std::fprintf(stderr, "xestrata: the expert arena: not registered again after the collapse (%s): its copies "
+                             "stay pageable, correct but slower\n", re_err.c_str());
+}
+}  // namespace
+
+namespace {
 // XESTRATA_ARENA_HOST_USM=auto: a probe arena built both ways, measured the way the prompt path streams experts -
 // expert-blob-sized copies chasing each other over the arena - not one continuous copy.  A continuous copy is
 // structurally blind here: it saturates the copy engine at L2/TLB reach, where the backings tie within 2 % on this
@@ -6386,6 +6452,8 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         if (!a->register_deferred(reg_err))
             std::fprintf(stderr, "xestrata generate: the arena's deferred registration failed (%s): its experts' "
                                  "copies stay unregistered, correct but slower\n", reg_err.c_str());
+        else if (strata::env_get("ARENA_COLLAPSE") != nullptr)   // the pages into 2 MiB blocks, measured around
+            collapse_arena_in_place(*a, (uint64_t) blob);
     }
     a->hold_in_place();   // filled: locking or pinning it now does not zero it before the load (#42)
     arena_ = a;
