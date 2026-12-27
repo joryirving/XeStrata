@@ -5,6 +5,7 @@
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -57,7 +58,9 @@ def main() -> None:
             "--expert-profile", str(SHARE / "data/expert-profile-qwen4-35b.bin"),
             "--expert-cache", str(args.expert_cache), "--prefill", "auto", "--spec", "auto", "--spec-min-p", "0.5",
             "--mtp", str(draft), "--draft", "mtp", "--kv", "int8", "--max-context", str(args.context),
-        ],
+            # XESTRATA_SERVE_ARGS: engine flags a deployment tunes without another image (shlex-split, appended, so
+            # one repeated here wins over the defaults above)
+        ] + shlex.split(os.environ.get("XESTRATA_SERVE_ARGS", "")),
         "expert_profile_save": str(profile_dir / "expert-profile-qwen4-35b-layla.bin"),
         "cwd": str(work),
         "log": str(work / "engine.log"),
