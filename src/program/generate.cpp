@@ -18388,6 +18388,23 @@ int main(int argc, char** argv) {
                          prompt_ms > 0 ? 1000.0 * (double) read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
                          decode_ms > 0 ? 1000.0 * (double) produced_n / decode_ms : 0.0, (long long) draft_accepted,
                          (long long) draft_offered, checks.size(), cancelled ? " (cancelled)" : "");
+            // XESTRATA_SERVE_STATS: this request's own share of the six host phases, as deltas - the accumulators
+            // run for the whole session and --stats prints them only when the engine exits, which a serving engine
+            // never does. readback is the window's GPU wait seen from the host; layers is the host's launch time.
+            if (strata::env_get("SERVE_STATS") != nullptr) {
+                static double p_ple = 0, p_embed = 0, p_layers = 0, p_head = 0, p_rb = 0, p_sample = 0;
+                static int64_t p_tok = 0;
+                if (phase_tokens > p_tok) {
+                    const double pt = (double) (phase_tokens - p_tok);
+                    std::fprintf(stderr, "xestrata serve: phases ms/token: PLE %.3f embed %.3f layers %.3f head %.3f "
+                                         "readback %.3f sample %.3f (over %lld tokens)\n",
+                                 (ms_ple - p_ple) / pt, (ms_embed - p_embed) / pt, (ms_layers - p_layers) / pt,
+                                 (ms_head - p_head) / pt, (ms_readback - p_rb) / pt, (ms_sample - p_sample) / pt,
+                                 (long long) (phase_tokens - p_tok));
+                }
+                p_ple = ms_ple; p_embed = ms_embed; p_layers = ms_layers; p_head = ms_head; p_rb = ms_readback;
+                p_sample = ms_sample; p_tok = phase_tokens;
+            }
             // the VRAM share of the experts the pool looked up while decoding; experts it sent over PCIe for the GPU
             // to read (--pcie-frac) are in neither count - #588: so that share is said beside it (raising --pcie-frac
             // raises the hit rate while the PCIe reads may make the decode slower)
