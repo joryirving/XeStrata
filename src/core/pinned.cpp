@@ -388,6 +388,7 @@ PinnedArena::PinnedArena(uint64_t bytes, uint64_t slice, const std::vector<uint6
     (void) slice;   // the registrations cover any slice geometry
     if (!bytes || bytes > std::numeric_limits<size_t>::max() - kHugePage)
         throw DeviceError("the expert arena requires a nonzero size");
+    std::string thp_fill;   // XESTRATA_ARENA_THP_RETRIES: what the fill left on huge pages (Linux only)
 #if defined(_WIN32)
     // Windows has no transparent huge pages (its large pages need a privilege an ordinary account lacks): 4 KB pages,
     // committed against the page file up front, as Windows has nothing like MAP_NORESERVE.
@@ -398,7 +399,6 @@ PinnedArena::PinnedArena(uint64_t bytes, uint64_t slice, const std::vector<uint6
                           std::to_string(GetLastError()) + ")");
     base = map_;
     const bool huge = false;
-    std::string thp_fill;   // XESTRATA_ARENA_THP_RETRIES: what the fill left on huge pages (Linux only)
 #else
     // Over-map by one huge page so the arena starts on a 2 MB boundary and THP can back it from the first byte.
     map_bytes_ = (size_t) bytes + kHugePage;
