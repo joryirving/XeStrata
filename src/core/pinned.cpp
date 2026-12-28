@@ -189,6 +189,54 @@ uint64_t free_huge_bytes() {
     return total;
 }
 
+// XESTRATA_ARENA_THP_RETRIES=N, with huge pages requested: before the loader writes a byte, one byte of every
+// 2 MiB region is faulted. That fault takes the whole region when the kernel can give it a huge page and one
+// small page when it cannot (with defrag "madvise" it asks the kernel to compact once per fault, then falls
+// back), so the regions left on small pages are dropped and asked for again, N times, each round letting the
+// kernel compact a little further. A mapping otherwise keeps whatever its first faults got for as long as it
+// lives: on one crowded host 74% of a 16 GiB arena landed on 2 MiB pages in one pass, and a 3k-token prompt
+// read at 1245 tok/s against 1430 on a freshly booted one. A region is known huge from /proc/self/pagemap -
+// its second page is present only when its first fault took the whole region - so nothing is assumed about
+// frame numbers. Returns the passes made; `note` says what the last one left. Linux only.
+int thp_prefill(uint8_t* base, uint64_t bytes, std::string& note) {
+    note.clear();
+    const char* e = strata::env_get("ARENA_THP_RETRIES");
+    if (e == nullptr) return 0;
+    const int retries = std::max(0, std::atoi(e));
+    const uint64_t n = (bytes / kHugePage) * kHugePage;
+    if (retries == 0 || n == 0) return 0;
+    const int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { note = "huge-page fill: /proc/self/pagemap cannot be opened"; return 0; }
+    auto region_huge = [&](uint64_t off) {
+        uint64_t ent = 0;
+        const off_t at = (off_t) ((((uintptr_t) base + off + 4096) / 4096) * 8);
+        return pread(fd, &ent, sizeof ent, at) == (ssize_t) sizeof ent && ((ent >> 63) & 1) != 0;
+    };
+    std::vector<uint64_t> missed;
+    uint64_t covered = 0;
+    int pass = 0;
+    for (;; ++pass) {
+        for (uint64_t off : missed) base[off] = 1;   // the regions dropped below, asked for again
+        missed.clear();
+        covered = 0;
+        for (uint64_t off = 0; off + kHugePage <= n; off += kHugePage) {
+            if (pass == 0) base[off] = 1;
+            if (region_huge(off)) ++covered; else missed.push_back(off);
+        }
+        std::fprintf(stderr, "xestrata: expert arena: huge-page fill, pass %d: %llu of %llu regions on 2 MiB pages (%.1f%%)\n",
+                     pass + 1, (unsigned long long) covered, (unsigned long long) (n / kHugePage),
+                     100.0 * (double) covered / (double) (n / kHugePage));
+        if (missed.empty() || pass >= retries) break;
+        for (uint64_t off : missed) (void) madvise(base + off, (size_t) kHugePage, MADV_DONTNEED);
+    }
+    close(fd);
+    char t[96];
+    std::snprintf(t, sizeof t, "huge-page fill: %d pass%s, %.1f%% of the arena on 2 MiB pages", pass + 1, pass ? "es" : "",
+                  100.0 * (double) covered / (double) (n / kHugePage));
+    note = t;
+    return pass + 1;
+}
+
 std::string thp_request_skipped(uint64_t bytes) {
     if (strata::env_get("NO_ARENA_THP") != nullptr) return "transparent huge pages skipped (XESTRATA_NO_ARENA_THP)";
     std::string mode;
@@ -340,6 +388,7 @@ PinnedArena::PinnedArena(uint64_t bytes, uint64_t slice, const std::vector<uint6
     (void) slice;   // the registrations cover any slice geometry
     if (!bytes || bytes > std::numeric_limits<size_t>::max() - kHugePage)
         throw DeviceError("the expert arena requires a nonzero size");
+    std::string thp_fill;   // XESTRATA_ARENA_THP_RETRIES: what the fill left on huge pages (Linux only)
 #if defined(_WIN32)
     // Windows has no transparent huge pages (its large pages need a privilege an ordinary account lacks): 4 KB pages,
     // committed against the page file up front, as Windows has nothing like MAP_NORESERVE.
@@ -361,6 +410,7 @@ PinnedArena::PinnedArena(uint64_t bytes, uint64_t slice, const std::vector<uint6
     base = (void*) (((uintptr_t) map_ + kHugePage - 1) & ~(uintptr_t) (kHugePage - 1));
     const std::string thp_skip = thp_request_skipped(bytes);
     const bool huge = thp_skip.empty() && madvise(base, (size_t) bytes, MADV_HUGEPAGE) == 0;
+    if (huge) (void) thp_prefill((uint8_t*) base, bytes, thp_fill);   // the pages first: the loader then writes into them
 #endif
     // Registered before the loader touches a page: the B70 run showed later writes reach the device intact.
     // Unless the scope building this arena asked for the fill first (arena_registration_deferred): the load's page
@@ -398,6 +448,7 @@ PinnedArena::PinnedArena(uint64_t bytes, uint64_t slice, const std::vector<uint6
                                : "madvise(MADV_HUGEPAGE) refused: 4 KB pages") +
            "; no mlock";
 #endif
+    if (!thp_fill.empty()) note += "; " + thp_fill;
 }
 
 PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, uint64_t pad, bool host_usm,
